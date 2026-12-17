@@ -1,0 +1,282 @@
+import React, { useMemo, useState } from 'react';
+import { FileSpreadsheet, Upload, X } from 'lucide-react';
+import { useJobStore } from '../../store/JobContext';
+import { UnitSystem } from '../../types/molding';
+import {
+  autoMapColumns,
+  buildTrialsFromParsedRows,
+  ColumnTarget,
+  parseTabularText,
+} from '../../utils/csv';
+import { formatValue, getUnitLabel } from '../../utils/units';
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+}
+
+function encodeTarget(t: ColumnTarget): string {
+  if (t.kind === 'param') return `param:${t.id}`;
+  if (t.kind === 'output') return `output:${t.id}`;
+  return t.kind;
+}
+
+function decodeTarget(val: string): ColumnTarget {
+  if (val.startsWith('param:')) return { kind: 'param', id: val.slice(6) };
+  if (val.startsWith('output:')) return { kind: 'output', id: val.slice(7) };
+  if (val === 'trialNumber' || val === 'defects' || val === 'notes') return { kind: val };
+  return { kind: 'ignore' };
+}
+
+export function CsvImportModal({ open, onClose }: Props) {
+  const { activeJob, unitSystem, recommendation, importTrials, setActiveTab } = useJobStore();
+  const [rawText, setRawText] = useState('');
+  const [csvUnits, setCsvUnits] = useState<UnitSystem>(unitSystem);
+  const [manualMappings, setManualMappings] = useState<ColumnTarget[] | null>(null);
+
+  const buildExamplePaste = () => {
+    const activeParams = activeJob.parameters.filter((p) => p.active);
+    const headers = [
+      ...activeParams.map((p) => `${p.name} (${getUnitLabel(p.quantity, csvUnits, p.customUnit)})`),
+      ...activeJob.outputs.map((o) => `${o.name} (${getUnitLabel(o.quantity, csvUnits, o.customUnit)})`),
+      'Defects',
+      'Notes',
+    ];
+    const row1 = [
+      ...activeParams.map((p) => {
+        const base = recommendation.currentParams[p.id] ?? (p.min + p.max) / 2;
+        return formatValue(base, p.quantity, csvUnits);
+      }),
+      ...activeJob.outputs.map((o) => formatValue(o.target - o.tolerance * 0.4, o.quantity, csvUnits)),
+      '',
+      'Example check run A',
+    ];
+    const row2 = [
+      ...activeParams.map((p) => {
+        const rec = recommendation.recommendedParams[p.id] ?? (p.min + p.max) / 2;
+        return formatValue(rec, p.quantity, csvUnits);
+      }),
+      ...activeJob.outputs.map((o) => formatValue(o.target, o.quantity, csvUnits)),
+      '',
+      'Example verification run B',
+    ];
+    return [headers.join('\t'), row1.join('\t'), row2.join('\t')].join('\n');
+  };
+
+  const parsed = useMemo(() => parseTabularText(rawText), [rawText]);
+
+  const mappings = useMemo(() => {
+    if (manualMappings && manualMappings.length === parsed.headers.length) {
+      return manualMappings;
+    }
+    return autoMapColumns(parsed.headers, activeJob);
+  }, [manualMappings, parsed.headers, activeJob]);
+
+  const nextTrialNum = useMemo(
+    () => activeJob.trials.reduce((m, t) => Math.max(m, t.trialNumber), 0) + 1,
+    [activeJob.trials]
+  );
+
+  const preview = useMemo(() => {
+    if (parsed.rows.length === 0) return { trials: [], skippedCount: 0, warnings: [] };
+    return buildTrialsFromParsedRows(
+      parsed.rows,
+      mappings,
+      activeJob,
+      csvUnits,
+      nextTrialNum
+    );
+  }, [parsed.rows, mappings, activeJob, csvUnits, nextTrialNum]);
+
+  if (!open) return null;
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const text = await file.text();
+    setRawText(text);
+    setManualMappings(null);
+  };
+
+  const handleMappingChange = (colIdx: number, val: string) => {
+    const next = [...mappings];
+    next[colIdx] = decodeTarget(val);
+    setManualMappings(next);
+  };
+
+  const handleImport = () => {
+    if (preview.trials.length === 0) return;
+    importTrials(preview.trials);
+    onClose();
+    setRawText('');
+    setManualMappings(null);
+    setActiveTab('trials');
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="csv-modal-title">
+      <div className="modal-panel">
+        <div className="modal-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <FileSpreadsheet size={18} color="var(--accent)" />
+            <h2 id="csv-modal-title" style={{ margin: 0, fontSize: 16 }}>
+              Batch Import Trials (CSV or Excel Copy-Paste)
+            </h2>
+          </div>
+          <button type="button" className="btn btn-icon" onClick={onClose} aria-label="Close modal">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body stack-gap">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <label className="btn" style={{ cursor: 'pointer' }}>
+                <Upload size={14} />
+                Upload .CSV / .TSV File
+                <input
+                  type="file"
+                  accept=".csv,.tsv,.txt,text/csv"
+                  style={{ display: 'none' }}
+                  onChange={handleFileUpload}
+                />
+              </label>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setRawText(buildExamplePaste());
+                  setManualMappings(null);
+                }}
+              >
+                Load Example Paste
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                Units in File:
+              </span>
+              <div className="segmented">
+                <button
+                  type="button"
+                  className={`segmented-btn ${csvUnits === 'SI' ? 'active' : ''}`}
+                  onClick={() => setCsvUnits('SI')}
+                >
+                  Metric (SI)
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${csvUnits === 'US' ? 'active' : ''}`}
+                  onClick={() => setCsvUnits('US')}
+                >
+                  US Customary
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="csv-paste-area" className="field-label">
+              Paste CSV or tab-separated spreadsheet rows (first row = headers)
+            </label>
+            <textarea
+              id="csv-paste-area"
+              className="textarea mono"
+              rows={5}
+              placeholder="Paste rows directly from Excel / Google Sheets or upload a CSV file..."
+              value={rawText}
+              onChange={(e) => {
+                setRawText(e.target.value);
+                setManualMappings(null);
+              }}
+            />
+          </div>
+
+          {parsed.headers.length > 0 && (
+            <div>
+              <h3 style={{ margin: '0 0 8px', fontSize: 13.5 }}>
+                Column Mapping ({parsed.rows.length} data {parsed.rows.length === 1 ? 'row' : 'rows'} detected)
+              </h3>
+              <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Source Header</th>
+                      <th>Sample Cell</th>
+                      <th>Map To Job Field</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {parsed.headers.map((header, idx) => (
+                      <tr key={idx}>
+                        <td>
+                          <strong>{header}</strong>
+                        </td>
+                        <td className="mono" style={{ color: 'var(--text-muted)' }}>
+                          {parsed.rows[0]?.[idx] || '—'}
+                        </td>
+                        <td>
+                          <select
+                            className="select input-sm"
+                            value={encodeTarget(mappings[idx] ?? { kind: 'ignore' })}
+                            onChange={(e) => handleMappingChange(idx, e.target.value)}
+                          >
+                            <option value="ignore">— Ignore Column —</option>
+                            <option value="trialNumber">Trial #</option>
+                            <optgroup label="Process Parameters">
+                              {activeJob.parameters.map((p) => (
+                                <option key={p.id} value={`param:${p.id}`}>
+                                  {p.name} ({getUnitLabel(p.quantity, csvUnits, p.customUnit)})
+                                </option>
+                              ))}
+                            </optgroup>
+                            <optgroup label="Target Outputs">
+                              {activeJob.outputs.map((o) => (
+                                <option key={o.id} value={`output:${o.id}`}>
+                                  {o.name} ({getUnitLabel(o.quantity, csvUnits, o.customUnit)})
+                                </option>
+                              ))}
+                            </optgroup>
+                            <option value="defects">Defects</option>
+                            <option value="notes">Notes</option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {parsed.rows.length > 0 && (
+            <div className={`status-banner ${preview.trials.length > 0 ? 'success' : 'warn'}`} style={{ marginBottom: 0 }}>
+              <span>
+                Ready to import <strong>{preview.trials.length}</strong> valid{' '}
+                {preview.trials.length === 1 ? 'trial' : 'trials'}
+                {preview.skippedCount > 0 ? ` (${preview.skippedCount} skipped due to missing required outputs)` : ''}.
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="modal-footer">
+          <button type="button" className="btn" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            id="btn-confirm-csv-import"
+            type="button"
+            className="btn btn-primary"
+            disabled={preview.trials.length === 0}
+            onClick={handleImport}
+          >
+            Import {preview.trials.length} {preview.trials.length === 1 ? 'Trial' : 'Trials'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
