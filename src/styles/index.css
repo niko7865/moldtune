@@ -331,6 +331,18 @@ button {
   color: var(--accent);
 }
 
+.tab-count.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid var(--warn-border);
+}
+
+.tab-count.danger {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+
 /* Main Content */
 .main-container {
   max-width: 1440px;
@@ -816,6 +828,64 @@ table.data-table tr.row-excluded {
   flex-wrap: wrap;
   gap: 8px;
   min-height: 32px;
+}
+
+/* Data Health & Bias Audit */
+.health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.health-item {
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.health-item.error {
+  border-color: var(--danger-border);
+  border-left-color: var(--danger);
+  background: #fefafa;
+}
+
+.health-item.warning {
+  border-color: var(--warn-border);
+  border-left-color: var(--warn);
+  background: #fffdf5;
+}
+
+.health-item.info {
+  border-color: var(--accent-border);
+  border-left-color: var(--accent);
+  background: #f8fbff;
+}
+
+.health-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.health-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+
+.trial-flag-btn {
+  padding: 1px 6px;
+  cursor: pointer;
+  line-height: 1.2;
 }
 
 /* Dropdown Menu */

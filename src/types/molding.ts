@@ -234,3 +234,67 @@ export interface HeatmapData {
   yValues: number[];
   cells: HeatmapCell[][];
 }
+
+export interface TrialFitResidual {
+  trialId: string;
+  trialNumber: number;
+  observed: number;
+  predicted: number;
+  residual: number;
+  leverage: number;
+  looResidual: number;
+  studentizedResidual: number;
+  cooksDistance: number;
+}
+
+export type DiagnosticSeverity = 'error' | 'warning' | 'info';
+
+export type DiagnosticCategory =
+  | 'outlier'
+  | 'leverage'
+  | 'collinearity'
+  | 'physics'
+  | 'drift'
+  | 'repeatability'
+  | 'bounds'
+  | 'extrapolation'
+  | 'import';
+
+export interface DiagnosticFinding {
+  id: string;
+  severity: DiagnosticSeverity;
+  category: DiagnosticCategory;
+  title: string;
+  detail: string;
+  suggestion: string;
+  trialIds?: string[];
+  paramIds?: string[];
+  outputIds?: string[];
+  metricLabel?: string;
+}
+
+export interface TrialFlagSummary {
+  trialId: string;
+  highestSeverity: DiagnosticSeverity;
+  findings: DiagnosticFinding[];
+}
+
+export interface CollinearPair {
+  paramAId: string;
+  paramAName: string;
+  paramBId: string;
+  paramBName: string;
+  correlation: number;
+}
+
+export interface DataHealthReport {
+  status: 'healthy' | 'caution' | 'issues';
+  healthScore: number;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  findings: DiagnosticFinding[];
+  trialFlags: Record<string, TrialFlagSummary>;
+  collinearPairs: CollinearPair[];
+  vifs: Record<string, number>;
+}

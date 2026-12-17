@@ -1,13 +1,16 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
   FileSpreadsheet,
+  Info,
   Plus,
   Send,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import { DEFECT_CATALOG } from '../../data/presets';
 import { isTargetInSpec } from '../../engine/desirability';
@@ -24,13 +27,15 @@ export function TrialLogTab({ onOpenCsvImport }: Props) {
   const {
     activeJob,
     unitSystem,
+    dataHealth,
     addTrial,
     updateTrial,
     deleteTrial,
     applyParamsToTrialForm,
+    setActiveTab,
   } = useJobStore();
 
-  const [filter, setFilter] = useState<'all' | 'clean' | 'defects'>('all');
+  const [filter, setFilter] = useState<'all' | 'clean' | 'defects' | 'flagged'>('all');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editParams, setEditParams] = useState<Record<string, string>>({});
   const [editOutputs, setEditOutputs] = useState<Record<string, string>>({});
@@ -42,12 +47,23 @@ export function TrialLogTab({ onOpenCsvImport }: Props) {
     [activeJob.parameters]
   );
 
+  const flaggedCount = useMemo(
+    () =>
+      activeJob.trials.filter(
+        (t) => !t.excluded && Boolean(dataHealth.trialFlags[t.id])
+      ).length,
+    [activeJob.trials, dataHealth.trialFlags]
+  );
+
   const trialsSorted = useMemo(() => {
     const list = [...activeJob.trials].sort((a, b) => a.trialNumber - b.trialNumber);
     if (filter === 'clean') return list.filter((t) => t.defects.length === 0);
     if (filter === 'defects') return list.filter((t) => t.defects.length > 0);
+    if (filter === 'flagged') {
+      return list.filter((t) => !t.excluded && Boolean(dataHealth.trialFlags[t.id]));
+    }
     return list;
-  }, [activeJob.trials, filter]);
+  }, [activeJob.trials, filter, dataHealth.trialFlags]);
 
   const startEdit = (t: TrialRun) => {
     const ep: Record<string, string> = {};
@@ -165,6 +181,15 @@ export function TrialLogTab({ onOpenCsvImport }: Props) {
             >
               Defects ({activeJob.trials.filter((t) => t.defects.length > 0).length})
             </button>
+            {flaggedCount > 0 && (
+              <button
+                type="button"
+                className={`segmented-btn ${filter === 'flagged' ? 'active' : ''}`}
+                onClick={() => setFilter('flagged')}
+              >
+                Flagged ({flaggedCount})
+              </button>
+            )}
           </div>
 
           <button type="button" className="btn" onClick={onOpenCsvImport}>
@@ -219,7 +244,39 @@ export function TrialLogTab({ onOpenCsvImport }: Props) {
                 return (
                   <tr key={t.id} className={t.excluded ? 'row-excluded' : undefined}>
                     <td className="tabular" style={{ fontWeight: 700 }}>
-                      T{t.trialNumber}
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <span>T{t.trialNumber}</span>
+                        {!t.excluded &&
+                          dataHealth.trialFlags[t.id] &&
+                          (() => {
+                            const flag = dataHealth.trialFlags[t.id];
+                            const badgeClass =
+                              flag.highestSeverity === 'error'
+                                ? 'badge-danger'
+                                : flag.highestSeverity === 'warning'
+                                ? 'badge-warn'
+                                : 'badge-info';
+                            const tooltip = flag.findings.map((f) => f.title).join(' | ');
+                            return (
+                              <button
+                                type="button"
+                                className={`badge ${badgeClass} trial-flag-btn`}
+                                title={`${tooltip} (Click to inspect in Data Health Audit)`}
+                                aria-label={`Data health flags for Trial ${t.trialNumber}: ${tooltip}`}
+                                onClick={() => setActiveTab('analysis')}
+                              >
+                                {flag.highestSeverity === 'error' ? (
+                                  <XCircle size={11} />
+                                ) : flag.highestSeverity === 'warning' ? (
+                                  <AlertTriangle size={11} />
+                                ) : (
+                                  <Info size={11} />
+                                )}
+                                {flag.findings.length > 1 ? flag.findings.length : null}
+                              </button>
+                            );
+                          })()}
+                      </div>
                     </td>
                     <td>
                       <input

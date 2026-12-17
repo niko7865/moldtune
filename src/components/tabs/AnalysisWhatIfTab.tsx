@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, RotateCcw, Sparkles } from 'lucide-react';
+import { checkExtrapolation } from '../../engine/diagnostics';
 import { evaluateWhatIf } from '../../engine/optimizer';
 import { useJobStore } from '../../store/JobContext';
 import {
@@ -11,6 +12,7 @@ import {
   roundToDecimals,
   toDisplayValue,
 } from '../../utils/units';
+import { DataHealthPanel } from '../DataHealthPanel';
 import { OperatingWindowHeatmap } from '../charts/OperatingWindowHeatmap';
 import { SensitivityChart } from '../charts/SensitivityChart';
 
@@ -57,6 +59,11 @@ export function AnalysisWhatIfTab() {
     [activeJob, currentSimParams]
   );
 
+  const whatIfExtrapolation = useMemo(
+    () => checkExtrapolation(activeJob, currentSimParams, unitSystem, 'What-If settings'),
+    [activeJob, currentSimParams, unitSystem]
+  );
+
   const selectedOutput =
     activeJob.outputs.find((o) => o.id === selectedOutputId) ?? activeJob.outputs[0];
   const selectedSummary = recommendation.modelSummaries.find(
@@ -72,6 +79,8 @@ export function AnalysisWhatIfTab() {
 
   return (
     <div className="stack-gap">
+      <DataHealthPanel />
+
       <section className="grid-2-equal">
         {/* Left: Batch Parameter Sensitivity & Model Diagnostics */}
         <div className="card">
@@ -300,6 +309,17 @@ export function AnalysisWhatIfTab() {
                   <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <AlertTriangle size={15} />
                     {whatIfEval.defectWarning} (Risk {(whatIfEval.defectRisk * 100).toFixed(0)}%)
+                  </span>
+                </div>
+              )}
+
+              {whatIfExtrapolation.length > 0 && (
+                <div className="status-banner warn" style={{ marginTop: 10, marginBottom: 0 }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <AlertTriangle size={15} />
+                    <span>
+                      <strong>Extrapolation:</strong> {whatIfExtrapolation[0].detail}
+                    </span>
                   </span>
                 </div>
               )}

@@ -1,7 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { SAMPLE_JOBS } from '../data/sampleJobs';
+import { runDataHealthAudit } from '../engine/diagnostics';
 import { runOptimization } from '../engine/optimizer';
 import {
+  DataHealthReport,
   MoldingJob,
   OptimizationRecommendation,
   OptimizationSettings,
@@ -70,6 +72,7 @@ interface JobContextValue {
   unitSystem: UnitSystem;
   optimizationSettings: OptimizationSettings;
   recommendation: OptimizationRecommendation;
+  dataHealth: DataHealthReport;
   activeTab: ActiveTab;
   draftTrialParams: Record<string, number> | null;
   whatIfParams: Record<string, number> | null;
@@ -115,6 +118,11 @@ export function JobProvider({ children }: { children: React.ReactNode }) {
   const recommendation = useMemo(
     () => runOptimization(activeJob, state.optimizationSettings),
     [activeJob, state.optimizationSettings]
+  );
+
+  const dataHealth = useMemo(
+    () => runDataHealthAudit(activeJob, recommendation, state.unitSystem),
+    [activeJob, recommendation, state.unitSystem]
   );
 
   const selectJob = useCallback((jobId: string) => {
@@ -273,6 +281,7 @@ export function JobProvider({ children }: { children: React.ReactNode }) {
     unitSystem: state.unitSystem,
     optimizationSettings: state.optimizationSettings,
     recommendation,
+    dataHealth,
     activeTab,
     draftTrialParams,
     whatIfParams,

@@ -32,6 +32,7 @@ export function OptimizeTab() {
     unitSystem,
     optimizationSettings,
     recommendation,
+    dataHealth,
     draftTrialParams,
     setOptimizationSettings,
     updateActiveJob,
@@ -39,6 +40,7 @@ export function OptimizeTab() {
     applyParamsToTrialForm,
     openInWhatIf,
     clearDraftTrialParams,
+    setActiveTab,
   } = useJobStore();
 
   const activeParams = useMemo(
@@ -442,6 +444,28 @@ export function OptimizeTab() {
                   <AlertTriangle size={15} />
                   {recommendation.defectWarning}
                 </span>
+              </div>
+            )}
+
+            {dataHealth.errorCount > 0 && (
+              <div className="status-banner danger" style={{ marginTop: 12, marginBottom: 0 }}>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <AlertTriangle size={15} />
+                  <span>
+                    <strong>
+                      {dataHealth.errorCount} Data Health{' '}
+                      {dataHealth.errorCount === 1 ? 'Error' : 'Errors'}:
+                    </strong>{' '}
+                    {dataHealth.findings[0]?.title}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setActiveTab('analysis')}
+                >
+                  Review Audit
+                </button>
               </div>
             )}
 

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { FileSpreadsheet, Upload, X } from 'lucide-react';
+import { AlertTriangle, FileSpreadsheet, Upload, X, XCircle } from 'lucide-react';
+import { auditImportPreview } from '../../engine/diagnostics';
 import { useJobStore } from '../../store/JobContext';
 import { UnitSystem } from '../../types/molding';
 import {
@@ -87,6 +88,19 @@ export function CsvImportModal({ open, onClose }: Props) {
       nextTrialNum
     );
   }, [parsed.rows, mappings, activeJob, csvUnits, nextTrialNum]);
+
+  const importAudit = useMemo(() => {
+    if (parsed.rows.length === 0) {
+      return { findings: [], suggestedUnitSystem: null };
+    }
+    return auditImportPreview(
+      parsed.rows,
+      mappings,
+      preview.trials,
+      activeJob,
+      csvUnits
+    );
+  }, [parsed.rows, mappings, preview.trials, activeJob, csvUnits]);
 
   if (!open) return null;
 
@@ -248,6 +262,57 @@ export function CsvImportModal({ open, onClose }: Props) {
                   </tbody>
                 </table>
               </div>
+            </div>
+          )}
+
+          {parsed.rows.length > 0 && (importAudit.findings.length > 0 || preview.warnings.length > 0) && (
+            <div className="stack-gap" style={{ gap: 8 }}>
+              {importAudit.findings.map((finding) => {
+                const isUnitMismatch =
+                  finding.id === 'import-unit-mismatch' &&
+                  importAudit.suggestedUnitSystem !== null;
+                return (
+                  <div
+                    key={finding.id}
+                    className={`status-banner ${finding.severity === 'error' ? 'danger' : 'warn'}`}
+                    style={{ marginBottom: 0, alignItems: 'flex-start' }}
+                  >
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                      {finding.severity === 'error' ? (
+                        <XCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                      ) : (
+                        <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                      )}
+                      <div>
+                        <div style={{ fontWeight: 700 }}>{finding.title}</div>
+                        <div style={{ fontSize: 12 }}>{finding.detail}</div>
+                      </div>
+                    </div>
+                    {isUnitMismatch && importAudit.suggestedUnitSystem && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={() => setCsvUnits(importAudit.suggestedUnitSystem!)}
+                      >
+                        Switch to{' '}
+                        {importAudit.suggestedUnitSystem === 'US'
+                          ? 'US Customary'
+                          : 'Metric (SI)'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              {preview.warnings.length > 0 && (
+                <div className="status-banner warn" style={{ marginBottom: 0 }}>
+                  <span style={{ fontSize: 12 }}>
+                    {preview.warnings.slice(0, 3).join(' ')}
+                    {preview.warnings.length > 3
+                      ? ` (+${preview.warnings.length - 3} more)`
+                      : ''}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 

@@ -35,6 +35,7 @@ export function Header({ onOpenCsvImport, onOpenNewJob }: Props) {
     jobs,
     activeJob,
     unitSystem,
+    dataHealth,
     activeTab,
     setActiveTab,
     setUnitSystem,
@@ -66,7 +67,13 @@ export function Header({ onOpenCsvImport, onOpenNewJob }: Props) {
     }
   };
 
-  const tabs: Array<{ id: ActiveTab; label: string; icon: React.ReactNode; badge?: number }> = [
+  const tabs: Array<{
+    id: ActiveTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeTone?: 'warn' | 'danger';
+  }> = [
     { id: 'optimize', label: 'Optimize', icon: <Activity size={15} /> },
     {
       id: 'trials',
@@ -74,7 +81,23 @@ export function Header({ onOpenCsvImport, onOpenNewJob }: Props) {
       icon: <Table2 size={15} />,
       badge: activeJob.trials.length,
     },
-    { id: 'analysis', label: 'Analysis & What-If', icon: <Sliders size={15} /> },
+    {
+      id: 'analysis',
+      label: 'Analysis & What-If',
+      icon: <Sliders size={15} />,
+      badge:
+        dataHealth.errorCount > 0
+          ? dataHealth.errorCount
+          : dataHealth.warningCount > 0
+          ? dataHealth.warningCount
+          : undefined,
+      badgeTone:
+        dataHealth.errorCount > 0
+          ? 'danger'
+          : dataHealth.warningCount > 0
+          ? 'warn'
+          : undefined,
+    },
     { id: 'setup', label: 'Job Setup', icon: <Settings size={15} /> },
   ];
 
@@ -240,7 +263,9 @@ export function Header({ onOpenCsvImport, onOpenNewJob }: Props) {
             >
               {tab.icon}
               <span>{tab.label}</span>
-              {tab.badge !== undefined && <span className="tab-count">{tab.badge}</span>}
+              {tab.badge !== undefined && (
+                <span className={`tab-count ${tab.badgeTone ?? ''}`}>{tab.badge}</span>
+              )}
             </button>
           ))}
         </div>

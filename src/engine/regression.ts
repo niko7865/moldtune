@@ -1,4 +1,10 @@
-import { ProcessParameter, SensitivityItem, TargetOutput, TrialRun } from '../types/molding';
+import {
+  ProcessParameter,
+  SensitivityItem,
+  TargetOutput,
+  TrialFitResidual,
+  TrialRun,
+} from '../types/molding';
 import { dot, invertMatrix, matMul, matVecMul, transpose } from './linalg';
 
 const LAMBDA_GRID = [0.005, 0.02, 0.08, 0.3, 1.0, 3.0];
@@ -21,6 +27,7 @@ export interface FittedTargetModel {
   /** Observed std of output */
   stdY: number;
   sensitivities: SensitivityItem[];
+  trialResiduals: TrialFitResidual[];
   predict: (paramsSi: Record<string, number>) => { mean: number; stdError: number };
 }
 
@@ -51,11 +58,24 @@ function buildDesignRow(
 interface CandidateFit {
   kind: 'linear' | 'quadratic';
   lambda: number;
+  k: number;
   beta: number[];
+  sse: number;
   rmse: number;
   mae: number;
   r2: number;
   loocvRmse: number;
+  yHat: number[];
+  residuals: number[];
+  leverages: number[];
+  looResiduals: number[];
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 function evaluateRidgeCandidate(
@@ -88,6 +108,9 @@ function evaluateRidgeCandidate(
   let sae = 0;
   let sst = 0;
   let looSse = 0;
+  const residuals: number[] = new Array(n);
+  const leverages: number[] = new Array(n);
+  const looResiduals: number[] = new Array(n);
 
   for (let i = 0; i < n; i++) {
     const resid = y[i] - yHat[i];
@@ -101,6 +124,10 @@ function evaluateRidgeCandidate(
     const h = Math.min(0.9999, Math.max(0, dot(X[i], Mx)));
     const looResid = resid / Math.max(1 - h, 1e-4);
     looSse += looResid * looResid;
+
+    residuals[i] = resid;
+    leverages[i] = h;
+    looResiduals[i] = looResid;
   }
 
   const rmse = Math.sqrt(sse / n);
@@ -111,11 +138,17 @@ function evaluateRidgeCandidate(
   return {
     kind,
     lambda,
+    k,
     beta,
+    sse,
     rmse,
     mae,
     r2,
     loocvRmse,
+    yHat,
+    residuals,
+    leverages,
+    looResiduals,
   };
 }
 
@@ -148,6 +181,7 @@ export function fitRidgeModel(
       meanY: output.target,
       stdY: 0,
       sensitivities: [],
+      trialResiduals: [],
       predict: () => ({ mean: output.target, stdError: output.tolerance }),
     };
   }
@@ -194,6 +228,7 @@ export function fitRidgeModel(
       meanY,
       stdY,
       sensitivities: [],
+      trialResiduals: [],
       predict: () => ({ mean: meanY, stdError: Math.max(stdY, output.tolerance * 0.5) }),
     };
   }
@@ -258,12 +293,50 @@ export function fitRidgeModel(
       meanY,
       stdY,
       sensitivities: [],
+      trialResiduals: [],
       predict: () => ({ mean: meanY, stdError: Math.max(stdY, output.tolerance * 0.5) }),
     };
   }
 
   const chosen = bestModel;
   const variedIds = variedParams.map((vp) => vp.id);
+
+  // Compute robust residual scale (resistant to single-outlier masking) and per-trial diagnostics
+  const absResids = chosen.residuals.map(Math.abs);
+  const madScale = 1.4826 * median(absResids);
+  const sortedSq = [...chosen.residuals.map((r) => r * r)].sort((a, b) => a - b);
+  const trimmedRmse =
+    n > 2
+      ? Math.sqrt(sortedSq.slice(0, n - 1).reduce((a, b) => a + b, 0) / (n - 1))
+      : chosen.rmse;
+  const robustScale = Math.max(madScale, trimmedRmse, output.tolerance * 0.2, 1e-9);
+  const mse = Math.max(
+    chosen.sse / Math.max(1, n - chosen.k),
+    Math.pow(output.tolerance * 0.1, 2),
+    1e-12
+  );
+
+  const trialResiduals: TrialFitResidual[] = validTrials.map((trial, i) => {
+    const residual = chosen.residuals[i];
+    const h = chosen.leverages[i];
+    const looResidual = chosen.looResiduals[i];
+    const studentizedResidual = looResidual / robustScale;
+    const cooksDistance =
+      ((residual * residual) / (chosen.k * mse)) *
+      (h / Math.max((1 - h) * (1 - h), 1e-6));
+
+    return {
+      trialId: trial.id,
+      trialNumber: trial.trialNumber,
+      observed: y[i],
+      predicted: chosen.yHat[i],
+      residual,
+      leverage: h,
+      looResidual,
+      studentizedResidual,
+      cooksDistance,
+    };
+  });
 
   const predictZ = (zVec: number[]): number => {
     const row = buildDesignRow(zVec, chosen.kind);
@@ -342,6 +415,7 @@ export function fitRidgeModel(
     meanY,
     stdY,
     sensitivities,
+    trialResiduals,
     predict,
   };
 }
