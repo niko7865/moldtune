@@ -193,6 +193,16 @@ function buildOpenAiBase(normalizedUrl: string): string {
   return normalizedUrl.endsWith('/v1') ? normalizedUrl : `${normalizedUrl}/v1`;
 }
 
+function isTemperatureUnsupportedError(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 422) return false;
+  return (
+    /temperature/i.test(bodyText) &&
+    /(deprecated|unsupported|not supported|invalid|does not support|cannot be set|not allowed)/i.test(
+      bodyText
+    )
+  );
+}
+
 function ensureApiKeyIfNeeded(
   provider: AiProvider,
   apiKey: string,
@@ -438,27 +448,47 @@ export async function callAiProvider(
           content: m.content,
         }));
 
-      const payload: Record<string, unknown> = {
-        model,
-        max_tokens: 2048,
-        temperature: settings.temperature,
-        messages: nonSystem,
+      const sendTemp = !/claude-(?:opus|sonnet|haiku)-([5-9]|\d{2,})/i.test(model);
+      const makeAnthropicPayload = (includeTemperature: boolean) => {
+        const payload: Record<string, unknown> = {
+          model,
+          max_tokens: 2048,
+          messages: nonSystem,
+        };
+        if (includeTemperature) {
+          payload.temperature = settings.temperature;
+        }
+        if (systemTexts.length > 0) {
+          payload.system = systemTexts.join('\n\n');
+        }
+        return payload;
       };
-      if (systemTexts.length > 0) {
-        payload.system = systemTexts.join('\n\n');
-      }
 
-      const res = await fetchImpl(`${check.normalizedUrl}/messages`, {
+      const anthropicHeaders = {
+        'Content-Type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      };
+
+      let res = await fetchImpl(`${check.normalizedUrl}/messages`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': key,
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
-        body: JSON.stringify(payload),
+        headers: anthropicHeaders,
+        body: JSON.stringify(makeAnthropicPayload(sendTemp)),
         signal: controller.signal,
       });
+
+      if (!res.ok && sendTemp && (res.status === 400 || res.status === 422)) {
+        const errText = await res.clone().text().catch(() => '');
+        if (isTemperatureUnsupportedError(res.status, errText)) {
+          res = await fetchImpl(`${check.normalizedUrl}/messages`, {
+            method: 'POST',
+            headers: anthropicHeaders,
+            body: JSON.stringify(makeAnthropicPayload(false)),
+            signal: controller.signal,
+          });
+        }
+      }
 
       if (!res.ok) throw await formatHttpError(res, settings.provider);
       const data = (await res.json()) as {
@@ -484,13 +514,13 @@ export async function callAiProvider(
       headers.Authorization = `Bearer ${key}`;
     }
 
-    const omitTemperature = /^o[134](-|$)/i.test(model);
-    const makePayload = (includeJsonFormat: boolean) => {
+    const sendTemp = !/^o[134](-|$)/i.test(model);
+    const makePayload = (includeJsonFormat: boolean, includeTemperature: boolean) => {
       const body: Record<string, unknown> = {
         model,
         messages,
       };
-      if (!omitTemperature) {
+      if (includeTemperature) {
         body.temperature = settings.temperature;
       }
       if (includeJsonFormat) {
@@ -502,17 +532,21 @@ export async function callAiProvider(
     let res = await fetchImpl(chatUrl, {
       method: 'POST',
       headers,
-      body: JSON.stringify(makePayload(Boolean(options.jsonMode))),
+      body: JSON.stringify(makePayload(Boolean(options.jsonMode), sendTemp)),
       signal: controller.signal,
     });
 
-    if (options.jsonMode && (res.status === 400 || res.status === 422)) {
-      res = await fetchImpl(chatUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(makePayload(false)),
-        signal: controller.signal,
-      });
+    if (!res.ok && (res.status === 400 || res.status === 422)) {
+      const errText = await res.clone().text().catch(() => '');
+      const tempUnsupported = sendTemp && isTemperatureUnsupportedError(res.status, errText);
+      if (options.jsonMode || tempUnsupported) {
+        res = await fetchImpl(chatUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(makePayload(false, tempUnsupported ? false : sendTemp)),
+          signal: controller.signal,
+        });
+      }
     }
 
     if (!res.ok) throw await formatHttpError(res, settings.provider);

@@ -260,6 +260,110 @@ describe('Multi-provider listProviderModels & callAiProvider', () => {
     const body = JSON.parse(String(init?.body));
     expect(body.system).toBe('be concise');
     expect(body.messages).toEqual([{ role: 'user', content: 'analyze' }]);
+    expect(body.temperature).toBe(0.2);
+  });
+
+  it('omits temperature upfront for Claude 5+ models (claude-opus-5-5)', async () => {
+    const mockFetch = vi.fn<typeof fetch>();
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ content: [{ type: 'text', text: 'opus 5.5 ok' }] }), {
+        status: 200,
+      })
+    );
+
+    const reply = await callAiProvider(
+      {
+        enabled: true,
+        provider: 'anthropic',
+        baseUrl: AI_PROVIDER_CONFIGS.anthropic.defaultBaseUrl,
+        model: 'claude-opus-5-5',
+        temperature: 0.2,
+        rememberApiKey: false,
+        anonymizeMetadata: true,
+      },
+      'sk-ant-test',
+      [{ role: 'user', content: 'analyze' }],
+      {},
+      mockFetch
+    );
+
+    expect(reply).toBe('opus 5.5 ok');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
+    expect(body.temperature).toBeUndefined();
+  });
+
+  it('retries without temperature when Anthropic or OpenAI-compatible models reject temperature with HTTP 400', async () => {
+    const mockFetch = vi.fn<typeof fetch>();
+
+    // Anthropic model returns HTTP 400 complaining temperature is deprecated -> retries once without temperature
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { message: "'temperature' is deprecated for this model." },
+        }),
+        { status: 400 }
+      )
+    );
+    mockFetch.mockResolvedValueOnce(
+      new Response(JSON.stringify({ content: [{ type: 'text', text: 'anthropic retry ok' }] }), {
+        status: 200,
+      })
+    );
+
+    const antReply = await callAiProvider(
+      {
+        enabled: true,
+        provider: 'anthropic',
+        baseUrl: AI_PROVIDER_CONFIGS.anthropic.defaultBaseUrl,
+        model: 'claude-custom-reasoning',
+        temperature: 0.2,
+        rememberApiKey: false,
+        anonymizeMetadata: true,
+      },
+      'sk-ant-test',
+      [{ role: 'user', content: 'analyze' }],
+      {},
+      mockFetch
+    );
+    expect(antReply).toBe('anthropic retry ok');
+    expect(JSON.parse(String(mockFetch.mock.calls[0][1]?.body)).temperature).toBe(0.2);
+    expect(JSON.parse(String(mockFetch.mock.calls[1][1]?.body)).temperature).toBeUndefined();
+
+    // OpenAI-compatible model returns HTTP 400 for unsupported temperature -> retries once without temperature
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { message: 'Unsupported parameter: temperature is not supported for this model.' },
+        }),
+        { status: 400 }
+      )
+    );
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: 'openai retry ok' } }] }),
+        { status: 200 }
+      )
+    );
+
+    const oaiReply = await callAiProvider(
+      {
+        enabled: true,
+        provider: 'openai_compat',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        model: 'reasoning-model-x',
+        temperature: 0.2,
+        rememberApiKey: false,
+        anonymizeMetadata: true,
+      },
+      'sk-or-test',
+      [{ role: 'user', content: 'analyze' }],
+      {},
+      mockFetch
+    );
+    expect(oaiReply).toBe('openai retry ok');
+    expect(JSON.parse(String(mockFetch.mock.calls[2][1]?.body)).temperature).toBe(0.2);
+    expect(JSON.parse(String(mockFetch.mock.calls[3][1]?.body)).temperature).toBeUndefined();
   });
 });
 
