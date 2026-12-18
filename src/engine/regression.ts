@@ -7,6 +7,8 @@ import {
 } from '../types/molding';
 import { dot, invertMatrix, matMul, matVecMul, transpose } from './linalg';
 
+const NON_NEGATIVE_CATEGORIES = new Set(['part_weight', 'dimension', 'warpage', 'cycle_time']);
+
 const LAMBDA_GRID = [0.005, 0.02, 0.08, 0.3, 1.0, 3.0];
 
 export interface FittedTargetModel {
@@ -28,6 +30,12 @@ export interface FittedTargetModel {
   stdY: number;
   sensitivities: SensitivityItem[];
   trialResiduals: TrialFitResidual[];
+  /** Pooled run-to-run standard deviation from repeated settings (null when no repeats) */
+  pureErrorSd: number | null;
+  /** Degrees of freedom behind pureErrorSd (sum of repeats minus groups) */
+  pureErrorDf: number;
+  /** Ids of varied parameters that received a squared (curvature) term */
+  curvatureParamIds: string[];
   predict: (paramsSi: Record<string, number>) => { mean: number; stdError: number };
 }
 
@@ -47,16 +55,56 @@ export function denormalizeParamValue(z: number, param: ProcessParameter): numbe
 
 function buildDesignRow(
   zValues: number[],
-  kind: 'linear' | 'quadratic'
+  kind: 'linear' | 'quadratic',
+  quadIdx: number[] = []
 ): number[] {
   if (kind === 'linear') {
     return [1, ...zValues];
   }
-  return [1, ...zValues, ...zValues.map((z) => z * z)];
+  return [1, ...zValues, ...quadIdx.map((i) => zValues[i] * zValues[i])];
+}
+
+/** Settings key used to recognise repeated runs (same values for every active parameter). */
+export function settingsKey(trial: TrialRun, params: ProcessParameter[]): string {
+  return params
+    .map((p) => {
+      const v = trial.params[p.id];
+      return Number.isFinite(v) ? (Math.round(v * 1e6) / 1e6).toString() : 'NA';
+    })
+    .join('|');
+}
+
+/** Pooled within-group standard deviation of y across groups of repeated settings. */
+export function computePureError(
+  trials: TrialRun[],
+  params: ProcessParameter[],
+  outputId: string
+): { sd: number | null; df: number; groupCount: number } {
+  const groups = new Map<string, number[]>();
+  for (const t of trials) {
+    const y = t.outputs[outputId];
+    if (!Number.isFinite(y)) continue;
+    const key = settingsKey(t, params);
+    const arr = groups.get(key);
+    if (arr) arr.push(y);
+    else groups.set(key, [y]);
+  }
+  let ss = 0;
+  let df = 0;
+  let groupCount = 0;
+  for (const ys of groups.values()) {
+    if (ys.length < 2) continue;
+    groupCount++;
+    const m = ys.reduce((a, b) => a + b, 0) / ys.length;
+    ss += ys.reduce((a, v) => a + (v - m) * (v - m), 0);
+    df += ys.length - 1;
+  }
+  return { sd: df > 0 ? Math.sqrt(ss / df) : null, df, groupCount };
 }
 
 interface CandidateFit {
   kind: 'linear' | 'quadratic';
+  quadIdx: number[];
   lambda: number;
   k: number;
   beta: number[];
@@ -83,7 +131,8 @@ function evaluateRidgeCandidate(
   y: number[],
   kind: 'linear' | 'quadratic',
   lambda: number,
-  meanY: number
+  meanY: number,
+  quadIdx: number[] = []
 ): CandidateFit | null {
   const n = X.length;
   const k = X[0].length;
@@ -137,6 +186,7 @@ function evaluateRidgeCandidate(
 
   return {
     kind,
+    quadIdx,
     lambda,
     k,
     beta,
@@ -182,6 +232,9 @@ export function fitRidgeModel(
       stdY: 0,
       sensitivities: [],
       trialResiduals: [],
+      pureErrorSd: null,
+      pureErrorDf: 0,
+      curvatureParamIds: [],
       predict: () => ({ mean: output.target, stdError: output.tolerance }),
     };
   }
@@ -229,6 +282,9 @@ export function fitRidgeModel(
       stdY,
       sensitivities: [],
       trialResiduals: [],
+      pureErrorSd: null,
+      pureErrorDf: 0,
+      curvatureParamIds: [],
       predict: () => ({ mean: meanY, stdError: Math.max(stdY, output.tolerance * 0.5) }),
     };
   }
@@ -251,22 +307,25 @@ export function fitRidgeModel(
     }
   }
 
-  // Check if Quadratic curvature is statistically justified
+  // Check if Quadratic curvature is statistically justified. Only parameters run at
+  // 3+ distinct levels can support a squared term; 2-level parameters stay linear
+  // without blocking curvature on the others.
   let bestModel = bestLinear;
-  const eachParamHas3Levels = variedParams.every((_, idx) => {
+  const quadIdx: number[] = [];
+  variedParams.forEach((_, idx) => {
     const sorted = [...zMatrix.map((r) => r[idx])].sort((a, b) => a - b);
     let distinct = 1;
     for (let i = 1; i < sorted.length; i++) {
       if (sorted[i] - sorted[i - 1] > 1e-4) distinct++;
     }
-    return distinct >= 3;
+    if (distinct >= 3) quadIdx.push(idx);
   });
 
-  if (bestLinear && n >= Math.max(7, 2 * p + 2) && eachParamHas3Levels) {
-    const XQuad = zMatrix.map((row) => buildDesignRow(row, 'quadratic'));
+  if (bestLinear && quadIdx.length > 0 && n >= Math.max(7, p + quadIdx.length + 3)) {
+    const XQuad = zMatrix.map((row) => buildDesignRow(row, 'quadratic', quadIdx));
     let bestQuad: CandidateFit | null = null;
     for (const lambda of LAMBDA_GRID) {
-      const cand = evaluateRidgeCandidate(XQuad, y, 'quadratic', lambda, meanY);
+      const cand = evaluateRidgeCandidate(XQuad, y, 'quadratic', lambda, meanY, quadIdx);
       if (cand && (!bestQuad || cand.loocvRmse < bestQuad.loocvRmse)) {
         bestQuad = cand;
       }
@@ -294,6 +353,9 @@ export function fitRidgeModel(
       stdY,
       sensitivities: [],
       trialResiduals: [],
+      pureErrorSd: null,
+      pureErrorDf: 0,
+      curvatureParamIds: [],
       predict: () => ({ mean: meanY, stdError: Math.max(stdY, output.tolerance * 0.5) }),
     };
   }
@@ -339,7 +401,7 @@ export function fitRidgeModel(
   });
 
   const predictZ = (zVec: number[]): number => {
-    const row = buildDesignRow(zVec, chosen.kind);
+    const row = buildDesignRow(zVec, chosen.kind, chosen.quadIdx);
     return dot(row, chosen.beta);
   };
 
@@ -349,7 +411,10 @@ export function fitRidgeModel(
       const val = Number.isFinite(raw) ? raw : denormalizeParamValue(centroidZ[param.id] ?? 0, param);
       return normalizeParamValue(val, param);
     });
-    const mean = predictZ(zVec);
+    const rawMean = predictZ(zVec);
+    // Physical outputs (weight, dimensions, flatness, cycle time) cannot go negative;
+    // a curved model extrapolating past zero would otherwise look like a perfect result.
+    const mean = NON_NEGATIVE_CATEGORIES.has(output.category) ? Math.max(0, rawMean) : rawMean;
 
     // Distance from centroid of training cloud in normalized units
     let distSq = 0;
@@ -366,11 +431,14 @@ export function fitRidgeModel(
   // Extract standardized parameter sensitivities around centroid
   const centroidVec = variedParams.map((vp) => centroidZ[vp.id] ?? 0);
   const rawEffects = variedParams.map((vp, idx) => {
+    // Local slope around the data centroid. Not clamped to [-1, 1]: when trials sit
+    // outside the configured bounds the centroid does too, and clamping collapsed the
+    // span to ~0 and blew the slope up by orders of magnitude.
     const zLow = [...centroidVec];
     const zHigh = [...centroidVec];
-    zLow[idx] = Math.max(-1, centroidVec[idx] - 0.5);
-    zHigh[idx] = Math.min(1, centroidVec[idx] + 0.5);
-    const spanZ = Math.max(1e-6, zHigh[idx] - zLow[idx]);
+    zLow[idx] = centroidVec[idx] - 0.5;
+    zHigh[idx] = centroidVec[idx] + 0.5;
+    const spanZ = zHigh[idx] - zLow[idx];
     // Full [-1, 1] normalized slope effect (delta over 1.0 unit of z = half full range)
     const slopePerZ = (predictZ(zHigh) - predictZ(zLow)) / spanZ;
     const spanSi = vp.max - vp.min;
@@ -400,6 +468,8 @@ export function fitRidgeModel(
   // Suppress unused import warning on paramMap if needed
   void paramMap;
 
+  const pureError = computePureError(validTrials, activeParams, output.id);
+
   return {
     outputId: output.id,
     outputName: output.name,
@@ -416,6 +486,9 @@ export function fitRidgeModel(
     stdY,
     sensitivities,
     trialResiduals,
+    pureErrorSd: pureError.sd,
+    pureErrorDf: pureError.df,
+    curvatureParamIds: chosen.kind === 'quadratic' ? chosen.quadIdx.map((i) => variedParams[i].id) : [],
     predict,
   };
 }

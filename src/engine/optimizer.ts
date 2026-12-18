@@ -21,7 +21,7 @@ import {
   penalizedObjective,
 } from './desirability';
 import { computeHeuristicCandidates } from './physics';
-import { fitRidgeModel, FittedTargetModel, normalizeParamValue } from './regression';
+import { fitRidgeModel, FittedTargetModel, normalizeParamValue, settingsKey } from './regression';
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -38,8 +38,10 @@ export function snapToTrustRegion(
   trustMax: number,
   anchorVal: number
 ): number {
-  const lo = Math.max(param.min, trustMin);
-  const hi = Math.min(param.max, trustMax);
+  // Bounds are widened to include the anchor so a trial logged outside the configured
+  // window is never silently clipped; moves can head back toward the window but not further out.
+  const lo = Math.max(Math.min(param.min, anchorVal), trustMin);
+  const hi = Math.min(Math.max(param.max, anchorVal), trustMax);
   const clamped = clamp(rawValue, lo, hi);
 
   const step = param.stepSize;
@@ -81,33 +83,60 @@ export function scoreTrialMeasured(trial: TrialRun, outputs: TargetOutput[]): nu
   return computeCompositeDesirability(scores, outputs);
 }
 
-function selectAnchorTrial(activeTrials: TrialRun[], outputs: TargetOutput[]): {
+/**
+ * Picks the anchor from clean trials, pooling repeated runs (identical settings) so a
+ * single lucky shot among many repeats cannot become the anchor. The returned anchor is
+ * the latest trial of the best group, with its outputs replaced by the group means.
+ */
+export function selectAnchorTrial(
+  activeTrials: TrialRun[],
+  outputs: TargetOutput[],
+  activeParams: ProcessParameter[] = []
+): {
   anchor: TrialRun | null;
   bestClean: TrialRun | null;
+  replicateCount: number;
 } {
   if (activeTrials.length === 0) {
-    return { anchor: null, bestClean: null };
+    return { anchor: null, bestClean: null, replicateCount: 0 };
   }
 
   const cleanTrials = activeTrials.filter((t) => t.defects.length === 0);
   if (cleanTrials.length > 0) {
-    let bestClean = cleanTrials[0];
-    let bestScore = scoreTrialMeasured(bestClean, outputs);
-    for (let i = 1; i < cleanTrials.length; i++) {
-      const s = scoreTrialMeasured(cleanTrials[i], outputs);
-      if (s > bestScore + 1e-6 || (Math.abs(s - bestScore) <= 1e-6 && cleanTrials[i].trialNumber > bestClean.trialNumber)) {
-        bestClean = cleanTrials[i];
-        bestScore = s;
+    const groups = new Map<string, TrialRun[]>();
+    for (const t of cleanTrials) {
+      const key = activeParams.length > 0 ? settingsKey(t, activeParams) : t.id;
+      const arr = groups.get(key);
+      if (arr) arr.push(t);
+      else groups.set(key, [t]);
+    }
+
+    let best: { rep: TrialRun; latest: TrialRun; score: number; count: number } | null = null;
+    for (const members of groups.values()) {
+      const latest = members.reduce((a, c) => (c.trialNumber >= a.trialNumber ? c : a));
+      const meanOutputs: Record<string, number> = { ...latest.outputs };
+      for (const out of outputs) {
+        const vals = members.map((m) => m.outputs[out.id]).filter((v) => Number.isFinite(v));
+        if (vals.length > 0) meanOutputs[out.id] = vals.reduce((a, b) => a + b, 0) / vals.length;
+      }
+      const rep: TrialRun = { ...latest, outputs: meanOutputs };
+      const score = scoreTrialMeasured(rep, outputs);
+      if (
+        !best ||
+        score > best.score + 1e-6 ||
+        (Math.abs(score - best.score) <= 1e-6 && latest.trialNumber > best.latest.trialNumber)
+      ) {
+        best = { rep, latest, score, count: members.length };
       }
     }
-    return { anchor: bestClean, bestClean };
+    return { anchor: best!.rep, bestClean: best!.latest, replicateCount: best!.count };
   }
 
   // All active trials have defects -> start recovery from most recent trial
   const latest = activeTrials.reduce((acc, cur) =>
     cur.trialNumber >= acc.trialNumber ? cur : acc
   );
-  return { anchor: latest, bestClean: null };
+  return { anchor: latest, bestClean: null, replicateCount: 1 };
 }
 
 function buildBaselineParams(
@@ -118,7 +147,8 @@ function buildBaselineParams(
   for (const p of activeParams) {
     const raw = anchor?.params[p.id];
     if (Number.isFinite(raw)) {
-      out[p.id] = clamp(raw as number, p.min, p.max);
+      // Keep the value that was actually run, even if it sits outside the configured bounds.
+      out[p.id] = raw as number;
     } else {
       const mid = (p.min + p.max) / 2;
       out[p.id] = snapToTrustRegion(mid, p, p.min, p.max, mid);
@@ -141,7 +171,8 @@ export function evaluateCandidate(
   outputs: TargetOutput[],
   defectiveTrials: TrialRun[],
   activeParams: ProcessParameter[],
-  anchorTrial?: TrialRun | null
+  anchorTrial?: TrialRun | null,
+  anchorOffsets?: Record<string, number>
 ): EvaluatedPoint {
   const predictions: TargetPrediction[] = [];
   const dMap: Record<string, number> = {};
@@ -149,6 +180,9 @@ export function evaluateCandidate(
   for (const out of outputs) {
     const model = models[out.id];
     const pred = model ? model.predict(candidateParams) : { mean: out.target, stdError: out.tolerance };
+    if (anchorOffsets && Number.isFinite(anchorOffsets[out.id])) {
+      pred.mean += anchorOffsets[out.id];
+    }
     const d = computeTargetDesirability(pred.mean, out);
     dMap[out.id] = d;
     predictions.push({
@@ -193,6 +227,9 @@ function summarizeModel(
     selectedLambda: model.selectedLambda,
     variedParamIds: model.variedParamIds,
     sensitivities: model.sensitivities,
+    pureErrorSd: model.pureErrorSd,
+    pureErrorDf: model.pureErrorDf,
+    curvatureParamIds: model.curvatureParamIds,
   };
 }
 
@@ -207,8 +244,8 @@ function getTrustBounds(
   const span = param.max - param.min;
   const maxDelta = span * clamp(maxStepFraction, 0.02, 1.0);
   return {
-    trustMin: Math.max(param.min, anchorVal - maxDelta),
-    trustMax: Math.min(param.max, anchorVal + maxDelta),
+    trustMin: Math.max(Math.min(param.min, anchorVal), anchorVal - maxDelta),
+    trustMax: Math.min(Math.max(param.max, anchorVal), anchorVal + maxDelta),
   };
 }
 
@@ -245,8 +282,24 @@ export function runOptimization(
 ): OptimizationRecommendation {
   const { activeParams, activeTrials, defectiveTrials, models } = fitJobModels(job);
   const unlockedParams = activeParams.filter((p) => !p.locked);
-  const { anchor, bestClean } = selectAnchorTrial(activeTrials, job.outputs);
+  const { anchor, bestClean, replicateCount } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
   const currentParams = buildBaselineParams(activeParams, anchor);
+
+  // Local bias correction: shift each model so it agrees with the anchor's measured result
+  // (pooled over repeats). Shrunk toward the raw model for single shots, since one noisy
+  // measurement should not fully override the fit. This keeps every recommendation honest
+  // relative to what was actually measured: a positive predicted gain means better than the anchor.
+  const anchorOffsets: Record<string, number> = {};
+  if (anchor && activeTrials.length >= 2) {
+    const w = replicateCount / (replicateCount + 1);
+    for (const out of job.outputs) {
+      const measured = anchor.outputs[out.id];
+      const model = models[out.id];
+      if (!model || !Number.isFinite(measured) || model.variedParamIds.length === 0) continue;
+      const raw = model.predict(currentParams).mean;
+      anchorOffsets[out.id] = w * (measured - raw);
+    }
+  }
 
   // Union of varied parameters across all outputs
   const variedSet = new Set<string>();
@@ -273,7 +326,8 @@ export function runOptimization(
     job.outputs,
     defectiveTrials,
     activeParams,
-    anchor
+    anchor,
+    anchorOffsets
   );
   const anchorMeasuredScore = anchor ? scoreTrialMeasured(anchor, job.outputs) : 0;
   const anchorInSpecCount = anchor
@@ -323,7 +377,7 @@ export function runOptimization(
       for (const candVal of gridSet) {
         if (Math.abs(candVal - curVal) < 1e-9) continue;
         const candParams = { ...currentParams, [param.id]: candVal };
-        const ev = evaluateCandidate(candParams, models, job.outputs, defectiveTrials, activeParams, anchor);
+        const ev = evaluateCandidate(candParams, models, job.outputs, defectiveTrials, activeParams, anchor, anchorOffsets);
         if (ev.penalizedScore > bestEval.penalizedScore + 1e-6) {
           bestEval = ev;
           bestVal = candVal;
@@ -366,7 +420,7 @@ export function runOptimization(
       }
       if (Math.abs(nextVal - curVal) > 1e-9) {
         const candParams = { ...currentParams, [param.id]: nextVal };
-        const ev = evaluateCandidate(candParams, models, job.outputs, defectiveTrials, activeParams, anchor);
+        const ev = evaluateCandidate(candParams, models, job.outputs, defectiveTrials, activeParams, anchor, anchorOffsets);
         // Synthetic ranking boost for heuristic moves so unvaried physics moves still surface clearly
         const baseScore = isVaried ? ev.penalizedScore : Math.max(ev.penalizedScore, anchorEval.penalizedScore + heur.score * 0.05);
         singleAlternatives.push({
@@ -478,7 +532,7 @@ export function runOptimization(
 
         for (const startPt of starts) {
           const cur = { ...startPt };
-          let curEval = evaluateCandidate(cur, models, job.outputs, defectiveTrials, activeParams, anchor);
+          let curEval = evaluateCandidate(cur, models, job.outputs, defectiveTrials, activeParams, anchor, anchorOffsets);
 
           for (const frac of stepSchedule) {
             let improved = true;
@@ -495,7 +549,7 @@ export function runOptimization(
                   const tryVal = clamp(cur[p.id] + dir * delta, b.lo, b.hi);
                   if (Math.abs(tryVal - cur[p.id]) < 1e-9) continue;
                   const cand = { ...cur, [p.id]: tryVal };
-                  const ev = evaluateCandidate(cand, models, job.outputs, defectiveTrials, activeParams, anchor);
+                  const ev = evaluateCandidate(cand, models, job.outputs, defectiveTrials, activeParams, anchor, anchorOffsets);
                   if (ev.penalizedScore > curEval.penalizedScore + 1e-6) {
                     cur[p.id] = tryVal;
                     curEval = ev;
@@ -512,7 +566,7 @@ export function runOptimization(
             const b = boundsByParam.get(p.id)!;
             snapped[p.id] = snapToTrustRegion(cur[p.id], p, b.lo, b.hi, currentParams[p.id]);
           }
-          let snappedEval = evaluateCandidate(snapped, models, job.outputs, defectiveTrials, activeParams, anchor);
+          let snappedEval = evaluateCandidate(snapped, models, job.outputs, defectiveTrials, activeParams, anchor, anchorOffsets);
 
           // Local coordinate polish on exact stepSize grid
           for (let pass = 0; pass < 2; pass++) {
@@ -529,7 +583,7 @@ export function runOptimization(
                 );
                 if (Math.abs(tryVal - snapped[p.id]) < 1e-9) continue;
                 const cand = { ...snapped, [p.id]: tryVal };
-                const ev = evaluateCandidate(cand, models, job.outputs, defectiveTrials, activeParams, anchor);
+                const ev = evaluateCandidate(cand, models, job.outputs, defectiveTrials, activeParams, anchor, anchorOffsets);
                 if (ev.penalizedScore > snappedEval.penalizedScore + 1e-6) {
                   snapped[p.id] = tryVal;
                   snappedEval = ev;
@@ -583,10 +637,28 @@ export function runOptimization(
     job.outputs,
     defectiveTrials,
     activeParams,
-    anchor
+    anchor,
+    anchorOffsets
   );
 
   // Add context-aware rationale notes
+  if (replicateCount > 1 && anchor) {
+    rationale.push(
+      `Anchor uses the mean of ${replicateCount} repeated runs at Trial #${anchor.trialNumber}'s settings, not a single shot.`
+    );
+  }
+  const changedAny = activeParams.some((p) => Math.abs(recommendedParams[p.id] - currentParams[p.id]) > 1e-9);
+  if (changedAny && anchor && confidenceLevel !== 'heuristic') {
+    const withinNoise = recEval.predictions.filter((pr) => {
+      const measured = anchor.outputs[pr.outputId];
+      return Number.isFinite(measured) && Math.abs(pr.predictedMean - measured) < pr.uncertainty;
+    });
+    if (withinNoise.length > 0) {
+      rationale.push(
+        'Predicted change is smaller than the model uncertainty. Run 3+ repeats at the new setting before trusting the result.'
+      );
+    }
+  }
   if (defectiveTrials.length > 0 && !anchorHasDefects) {
     rationale.push(
       `Respects ${defectiveTrials.length} defective trial boundary ${
@@ -612,17 +684,21 @@ export function runOptimization(
   }
 
   let statusBanner = 'Ready to optimize — enter your first baseline trial or apply suggested settings.';
+  const anchorLabel =
+    anchor && replicateCount > 1
+      ? `Trial #${anchor.trialNumber} (mean of ${replicateCount} repeats)`
+      : `Trial #${anchor?.trialNumber ?? ''}`;
   if (anchor) {
     if (anchorHasDefects) {
       statusBanner = `Trial #${anchor.trialNumber} has defects (${anchor.defects
         .map((d) => d.replace('_', ' '))
         .join(', ')}). Prioritizing defect recovery.`;
     } else if (anchorInSpecCount === job.outputs.length && job.outputs.length > 0) {
-      statusBanner = `Trial #${anchor.trialNumber} is In-Spec across all ${job.outputs.length} ${
+      statusBanner = `${anchorLabel} is In-Spec across all ${job.outputs.length} ${
         job.outputs.length === 1 ? 'target' : 'targets'
       } (Desirability ${(anchorMeasuredScore * 100).toFixed(0)}%).`;
     } else {
-      statusBanner = `Trial #${anchor.trialNumber} is ${anchorInSpecCount}/${job.outputs.length} targets in spec (Desirability ${(anchorMeasuredScore * 100).toFixed(0)}%).`;
+      statusBanner = `${anchorLabel} is ${anchorInSpecCount}/${job.outputs.length} targets in spec (Desirability ${(anchorMeasuredScore * 100).toFixed(0)}%).`;
     }
   }
 
@@ -633,6 +709,7 @@ export function runOptimization(
     mode: settings.mode,
     anchorTrialId: anchor?.id ?? null,
     anchorTrialNumber: anchor?.trialNumber ?? null,
+    anchorReplicateCount: replicateCount,
     anchorCompositeScore: anchorMeasuredScore,
     anchorInSpecCount,
     totalTargets: job.outputs.length,
@@ -657,7 +734,7 @@ export function evaluateWhatIf(
   candidateParams: Record<string, number>
 ): EvaluatedPoint {
   const { activeParams, activeTrials, defectiveTrials, models } = fitJobModels(job);
-  const { anchor } = selectAnchorTrial(activeTrials, job.outputs);
+  const { anchor } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
   return evaluateCandidate(
     candidateParams,
     models,

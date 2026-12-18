@@ -159,6 +159,11 @@ export interface TargetModelSummary {
   selectedLambda: number;
   variedParamIds: string[];
   sensitivities: SensitivityItem[];
+  /** Pooled run-to-run standard deviation from repeated settings (null when no repeats) */
+  pureErrorSd?: number | null;
+  pureErrorDf?: number;
+  /** Parameters that received a curvature (squared) term */
+  curvatureParamIds?: string[];
 }
 
 export interface TargetPrediction {
@@ -192,6 +197,8 @@ export interface OptimizationRecommendation {
   mode: AdjustmentMode;
   anchorTrialId: string | null;
   anchorTrialNumber: number | null;
+  /** Number of repeated runs pooled into the anchor's measured values */
+  anchorReplicateCount?: number;
   anchorCompositeScore: number;
   anchorInSpecCount: number;
   totalTargets: number;
