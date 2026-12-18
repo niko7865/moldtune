@@ -233,20 +233,30 @@ function summarizeModel(
   };
 }
 
+/** Share of the parameter window a data-driven move may go beyond the range actually run. */
+const MAX_EXTRAPOLATION_FRACTION = 0.1;
+
 function getTrustBounds(
   param: ProcessParameter,
   anchorVal: number,
-  maxStepFraction: number
+  maxStepFraction: number,
+  observed?: { min: number; max: number }
 ): { trustMin: number; trustMax: number } {
   if (param.locked) {
     return { trustMin: anchorVal, trustMax: anchorVal };
   }
   const span = param.max - param.min;
   const maxDelta = span * clamp(maxStepFraction, 0.02, 1.0);
-  return {
-    trustMin: Math.max(Math.min(param.min, anchorVal), anchorVal - maxDelta),
-    trustMax: Math.min(Math.max(param.max, anchorVal), anchorVal + maxDelta),
-  };
+  let trustMin = Math.max(Math.min(param.min, anchorVal), anchorVal - maxDelta);
+  let trustMax = Math.min(Math.max(param.max, anchorVal), anchorVal + maxDelta);
+  if (observed) {
+    // Model predictions are only trustworthy near data, so keep model-driven moves
+    // within a small margin of the settings that were actually run.
+    const margin = span * MAX_EXTRAPOLATION_FRACTION;
+    trustMin = Math.max(trustMin, Math.min(anchorVal, observed.min - margin));
+    trustMax = Math.min(trustMax, Math.max(anchorVal, observed.max + margin));
+  }
+  return { trustMin, trustMax };
 }
 
 /**
@@ -308,6 +318,11 @@ export function runOptimization(
       variedSet.add(pid);
     }
   }
+  const observedRange: Record<string, { min: number; max: number }> = {};
+  for (const p of activeParams) {
+    const vals = activeTrials.map((t) => t.params[p.id]).filter((v): v is number => Number.isFinite(v));
+    if (vals.length > 0) observedRange[p.id] = { min: Math.min(...vals), max: Math.max(...vals) };
+  }
   const variedUnlockedCount = unlockedParams.filter((p) => variedSet.has(p.id)).length;
 
   let confidenceLevel: ConfidenceLevel = 'data_modeled';
@@ -352,7 +367,12 @@ export function runOptimization(
 
   for (const param of unlockedParams) {
     const curVal = currentParams[param.id];
-    const { trustMin, trustMax } = getTrustBounds(param, curVal, settings.maxStepFraction);
+    const { trustMin, trustMax } = getTrustBounds(
+      param,
+      curVal,
+      settings.maxStepFraction,
+      variedSet.has(param.id) ? observedRange[param.id] : undefined
+    );
     const isVaried = variedSet.has(param.id);
 
     if (isVaried && activeTrials.length >= 2) {
@@ -495,7 +515,12 @@ export function runOptimization(
       const searchParams = unlockedParams.filter((p) => variedSet.has(p.id));
       const boundsByParam = new Map<string, { lo: number; hi: number }>();
       for (const p of searchParams) {
-        const { trustMin, trustMax } = getTrustBounds(p, currentParams[p.id], settings.maxStepFraction);
+        const { trustMin, trustMax } = getTrustBounds(
+          p,
+          currentParams[p.id],
+          settings.maxStepFraction,
+          observedRange[p.id]
+        );
         boundsByParam.set(p.id, { lo: trustMin, hi: trustMax });
       }
 
@@ -760,6 +785,7 @@ export function computeResponseSlice(
   const model = models[outputId];
   if (!model) return [];
 
+  const nonNegative = ['part_weight', 'dimension', 'warpage', 'cycle_time'].includes(output.category);
   const points: ResponseSlicePoint[] = [];
   for (let i = 0; i < steps; i++) {
     const val = param.min + (i / (steps - 1)) * (param.max - param.min);
@@ -767,7 +793,7 @@ export function computeResponseSlice(
     points.push({
       paramValue: val,
       predictedMean: pred.mean,
-      lowerBand: pred.mean - pred.stdError,
+      lowerBand: nonNegative ? Math.max(0, pred.mean - pred.stdError) : pred.mean - pred.stdError,
       upperBand: pred.mean + pred.stdError,
     });
   }

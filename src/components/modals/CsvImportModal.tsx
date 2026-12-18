@@ -9,7 +9,10 @@ import {
   autoMapColumns,
   buildTrialsFromParsedRows,
   ColumnTarget,
+  computeBoundsToCoverTrials,
+  detectUnitSystemFromHeaders,
   parseTabularText,
+  planImport,
 } from '../../utils/csv';
 import { formatValue, getUnitLabel } from '../../utils/units';
 
@@ -22,12 +25,13 @@ function encodeTarget(t: ColumnTarget): string {
   if (t.kind === 'param') return `param:${t.id}`;
   if (t.kind === 'output') return `output:${t.id}`;
   return t.kind;
+
 }
 
 function decodeTarget(val: string): ColumnTarget {
   if (val.startsWith('param:')) return { kind: 'param', id: val.slice(6) };
   if (val.startsWith('output:')) return { kind: 'output', id: val.slice(7) };
-  if (val === 'trialNumber' || val === 'defects' || val === 'notes') return { kind: val };
+  if (val === 'trialNumber' || val === 'defects' || val === 'notes' || val === 'newOutput') return { kind: val };
   return { kind: 'ignore' };
 }
 
@@ -38,9 +42,19 @@ export function CsvImportModal({ open, onClose }: Props) {
     recommendation,
     aiSettings,
     aiApiKey,
-    importTrials,
+    updateActiveJob,
     setActiveTab,
   } = useJobStore();
+  const [widenBounds, setWidenBounds] = useState(true);
+  const [detectedUnits, setDetectedUnits] = useState<UnitSystem | null>(null);
+
+  /** Sets the raw text and, when the headers say which units they use, switches the units toggle. */
+  const loadText = (text: string) => {
+    setRawText(text);
+    const detected = detectUnitSystemFromHeaders(parseTabularText(text).headers);
+    setDetectedUnits(detected);
+    if (detected) setCsvUnits(detected);
+  };
   const [rawText, setRawText] = useState('');
   const [csvUnits, setCsvUnits] = useState<UnitSystem>(unitSystem);
   const [manualMappings, setManualMappings] = useState<ColumnTarget[] | null>(null);
@@ -91,16 +105,36 @@ export function CsvImportModal({ open, onClose }: Props) {
     [activeJob.trials]
   );
 
+  const plan = useMemo(
+    () => planImport(activeJob, parsed.headers, parsed.rows, mappings, csvUnits),
+    [activeJob, parsed.headers, parsed.rows, mappings, csvUnits]
+  );
+
   const preview = useMemo(() => {
     if (parsed.rows.length === 0) return { trials: [], skippedCount: 0, warnings: [] };
     return buildTrialsFromParsedRows(
       parsed.rows,
-      mappings,
-      activeJob,
+      plan.mappings,
+      plan.job,
       csvUnits,
       nextTrialNum
     );
-  }, [parsed.rows, mappings, activeJob, csvUnits, nextTrialNum]);
+  }, [parsed.rows, plan, csvUnits, nextTrialNum]);
+
+  const boundsChanges = useMemo(
+    () => computeBoundsToCoverTrials(plan.job.parameters, preview.trials),
+    [plan.job.parameters, preview.trials]
+  );
+
+  /** The job as it will look after import (outputs, activated params, widened bounds). */
+  const jobAfterImport = useMemo(() => {
+    const parameters = plan.job.parameters.map((p) => {
+      const active = p.active || plan.paramsToActivate.includes(p.id);
+      const b = widenBounds ? boundsChanges[p.id] : undefined;
+      return b ? { ...p, active, min: b.min, max: b.max } : { ...p, active };
+    });
+    return { ...plan.job, parameters };
+  }, [plan, widenBounds, boundsChanges]);
 
   const importAudit = useMemo(() => {
     if (parsed.rows.length === 0) {
@@ -108,12 +142,16 @@ export function CsvImportModal({ open, onClose }: Props) {
     }
     return auditImportPreview(
       parsed.rows,
-      mappings,
+      plan.mappings,
       preview.trials,
-      activeJob,
+      jobAfterImport,
       csvUnits
     );
-  }, [parsed.rows, mappings, preview.trials, activeJob, csvUnits]);
+  }, [parsed.rows, plan.mappings, preview.trials, jobAfterImport, csvUnits]);
+
+  const unfedOutputs = plan.job.outputs.filter(
+    (o) => !plan.mappings.some((m) => m.kind === 'output' && m.id === o.id)
+  );
 
   if (!open) return null;
 
@@ -122,7 +160,7 @@ export function CsvImportModal({ open, onClose }: Props) {
     e.target.value = '';
     if (!file) return;
     const text = await file.text();
-    setRawText(text);
+    loadText(text);
     setManualMappings(null);
     setAiMappingInfo(null);
     setAiMappingError(null);
@@ -173,7 +211,14 @@ export function CsvImportModal({ open, onClose }: Props) {
 
   const handleImport = () => {
     if (preview.trials.length === 0) return;
-    importTrials(preview.trials);
+    const trials = preview.trials;
+    const { outputs, parameters } = jobAfterImport;
+    updateActiveJob((job) => ({
+      ...job,
+      outputs,
+      parameters,
+      trials: [...job.trials, ...trials],
+    }));
     onClose();
     setRawText('');
     setManualMappings(null);
@@ -254,7 +299,7 @@ export function CsvImportModal({ open, onClose }: Props) {
               placeholder="Paste rows directly from Excel / Google Sheets or upload a CSV file..."
               value={rawText}
               onChange={(e) => {
-                setRawText(e.target.value);
+                loadText(e.target.value);
                 setManualMappings(null);
                 setAiMappingInfo(null);
                 setAiMappingError(null);
@@ -341,6 +386,7 @@ export function CsvImportModal({ open, onClose }: Props) {
                                 </option>
                               ))}
                             </optgroup>
+                            <option value="newOutput">+ New result from this column</option>
                             <option value="defects">Defects</option>
                             <option value="notes">Notes</option>
                           </select>
@@ -404,12 +450,74 @@ export function CsvImportModal({ open, onClose }: Props) {
             </div>
           )}
 
+          {parsed.rows.length > 0 && (() => {
+            const notes: string[] = [];
+            if (detectedUnits) {
+              notes.push(
+                `Headers use ${detectedUnits === 'US' ? 'US Customary' : 'Metric'} units, so the file is read as ${detectedUnits === 'US' ? 'US Customary' : 'Metric (SI)'}.`
+              );
+            }
+            for (const o of plan.newOutputs) {
+              notes.push(
+                `Adds result "${o.name}" (goal: ${o.goal}, starting target ${formatValue(o.target, o.quantity, csvUnits)} ${getUnitLabel(o.quantity, csvUnits, o.customUnit)} from your data). Adjust it in Job Setup.`
+              );
+            }
+            for (const id of plan.droppedOutputIds) {
+              const o = activeJob.outputs.find((x) => x.id === id);
+              if (o) notes.push(`Removes the unused default result "${o.name}" (no column feeds it).`);
+            }
+            if (plan.paramsToActivate.length > 0) {
+              notes.push(
+                `Turns on ${plan.paramsToActivate
+                  .map((id) => activeJob.parameters.find((p) => p.id === id)?.name ?? id)
+                  .join(', ')} so the model uses that data.`
+              );
+            }
+            const boundIds = Object.keys(boundsChanges);
+            return notes.length > 0 || boundIds.length > 0 ? (
+              <div className="status-banner" style={{ marginBottom: 0, display: 'block' }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>This import will also:</div>
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5 }}>
+                  {notes.map((n) => (
+                    <li key={n}>{n}</li>
+                  ))}
+                </ul>
+                {boundIds.length > 0 && (
+                  <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start', fontSize: 12.5, marginTop: 6 }}>
+                    <input
+                      id="csv-widen-bounds"
+                      type="checkbox"
+                      checked={widenBounds}
+                      onChange={(e) => setWidenBounds(e.target.checked)}
+                    />
+                    <span>
+                      Widen parameter windows to cover the imported runs:{' '}
+                      {boundIds
+                        .map((id) => {
+                          const p = plan.job.parameters.find((x) => x.id === id)!;
+                          const b = boundsChanges[id];
+                          return `${p.name} ${formatValue(b.min, p.quantity, csvUnits)}–${formatValue(b.max, p.quantity, csvUnits)} ${getUnitLabel(p.quantity, csvUnits, p.customUnit)}`;
+                        })
+                        .join('; ')}
+                    </span>
+                  </label>
+                )}
+              </div>
+            ) : null;
+          })()}
+
           {parsed.rows.length > 0 && (
             <div className={`status-banner ${preview.trials.length > 0 ? 'success' : 'warn'}`} style={{ marginBottom: 0 }}>
               <span>
                 Ready to import <strong>{preview.trials.length}</strong> valid{' '}
                 {preview.trials.length === 1 ? 'trial' : 'trials'}
                 {preview.skippedCount > 0 ? ` (${preview.skippedCount} skipped due to missing required outputs)` : ''}.
+                {unfedOutputs.length > 0 && (
+                  <>
+                    {' '}No column is mapped to <strong>{unfedOutputs.map((o) => o.name).join(', ')}</strong>. Map
+                    the matching column to it, or choose “+ New result from this column”.
+                  </>
+                )}
               </span>
             </div>
           )}

@@ -69,6 +69,8 @@ export function ConvergenceChart({ trials, outputs, unitSystem }: Props) {
     return pad.top + plotH - ((val - yMin) / (yMax - yMin)) * plotH;
   };
 
+  // Show at most ~16 x-axis labels so trial numbers don't overlap on long histories
+  const labelEvery = Math.max(1, Math.ceil(points.length / 16));
   const polylinePts = points.map((p, idx) => `${scaleX(idx)},${scaleY(p.yDisp)}`).join(' ');
   const yBandTop = scaleY(specHigh);
   const yBandBottom = scaleY(specLow);
@@ -203,16 +205,18 @@ export function ConvergenceChart({ trials, outputs, unitSystem }: Props) {
                       !
                     </text>
                   )}
-                  <text
-                    x={cx}
-                    y={height - 10}
-                    textAnchor="middle"
-                    fontSize={10.5}
-                    fill="#64748b"
-                    className="tabular"
-                  >
-                    T{p.trial.trialNumber}
-                  </text>
+                  {(idx % labelEvery === 0 || idx === points.length - 1) && (
+                    <text
+                      x={cx}
+                      y={height - 10}
+                      textAnchor="middle"
+                      fontSize={10.5}
+                      fill="#64748b"
+                      className="tabular"
+                    >
+                      T{p.trial.trialNumber}
+                    </text>
+                  )}
                 </g>
               );
             })}

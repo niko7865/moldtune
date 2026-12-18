@@ -5,6 +5,10 @@ import { useJobStore } from '../../store/JobContext';
 import { GoalType, MoldingJob, ResponseCategory, UnitQuantity } from '../../types/molding';
 import { fromDisplayDelta, fromDisplayValue, getUnitLabel, toDisplayDelta, toDisplayValue } from '../../utils/units';
 
+function formatDefault(v: number): string {
+  return String(Number(v.toPrecision(3)));
+}
+
 interface Props {
   open: boolean;
   onClose: () => void;
@@ -69,8 +73,9 @@ export function NewJobModal({ open, onClose }: Props) {
     const d = defaultsSi[cat];
     setOutputName(d.name);
     setOutputGoal(d.goal);
-    setTargetDisplay(toDisplayValue(d.target, nextQty, unitSystem).toFixed(2));
-    setTolDisplay(toDisplayDelta(d.tol, nextQty, unitSystem).toFixed(2));
+    // 3 significant digits so small US values (e.g. 0.1 mm = 0.00394 in) don't round to 0.00
+    setTargetDisplay(formatDefault(toDisplayValue(d.target, nextQty, unitSystem)));
+    setTolDisplay(formatDefault(toDisplayDelta(d.tol, nextQty, unitSystem)));
   };
 
   const handleCreate = (e: React.FormEvent) => {

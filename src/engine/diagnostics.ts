@@ -17,7 +17,7 @@ import { formatDelta, formatValue, fromDisplayValue, getUnitLabel } from '../uti
 import { invertMatrix } from './linalg';
 import { fitJobModels } from './optimizer';
 import { PHYSICS_EFFECTS } from './physics';
-import { normalizeParamValue } from './regression';
+import { computePureError, normalizeParamValue, settingsKey } from './regression';
 
 const SEVERITY_RANK: Record<DiagnosticSeverity, number> = {
   error: 0,
@@ -167,6 +167,50 @@ export function checkExtrapolation(
 /**
  * Deterministic offline statistical and molding-physics audit of a MoldingJob.
  */
+const COLLAPSIBLE_PREFIXES = ['bounds-severe-', 'bounds-mild-', 'resin-window-', 'resin-degrade-'];
+
+/**
+ * Merges per-trial findings of the same kind on the same parameter (e.g. 49 trials with
+ * Mold Temp outside the resin window) into one finding listing the trials.
+ */
+function collapseRepeatedFindings(findings: DiagnosticFinding[], trials: TrialRun[]): void {
+  const numberById = new Map(trials.map((t) => [t.id, t.trialNumber]));
+  const groups = new Map<string, number[]>();
+  findings.forEach((f, idx) => {
+    const prefix = COLLAPSIBLE_PREFIXES.find((p) => f.id.startsWith(p));
+    if (!prefix || f.trialIds?.length !== 1 || f.paramIds?.length !== 1) return;
+    const key = `${prefix}${f.paramIds[0]}`;
+    const arr = groups.get(key);
+    if (arr) arr.push(idx);
+    else groups.set(key, [idx]);
+  });
+
+  const remove = new Set<number>();
+  for (const [key, idxs] of groups) {
+    if (idxs.length < 3) continue;
+    const first = findings[idxs[0]];
+    const trialIds = idxs.flatMap((i) => findings[i].trialIds ?? []);
+    const nums = trialIds
+      .map((id) => numberById.get(id))
+      .filter((v): v is number => v !== undefined)
+      .sort((a, b) => a - b);
+    const listed = nums.slice(0, 12).map((v) => `T${v}`).join(', ') + (nums.length > 12 ? `, +${nums.length - 12} more` : '');
+    findings[idxs[0]] = {
+      ...first,
+      id: `${key}-group`,
+      title: first.title.replace(/^T\d+ /, `${idxs.length} trials: `),
+      detail: `${first.detail.replace(/^Logged /, 'For example, ')} Affected: ${listed}.`,
+      trialIds,
+      metricLabel: `${idxs.length} trials`,
+    };
+    idxs.slice(1).forEach((i) => remove.add(i));
+  }
+  if (remove.size === 0) return;
+  const kept = findings.filter((_, i) => !remove.has(i));
+  findings.length = 0;
+  findings.push(...kept);
+}
+
 export function runDataHealthAudit(
   job: MoldingJob,
   recommendation?: OptimizationRecommendation,
@@ -331,7 +375,11 @@ export function runDataHealthAudit(
       const tol = Math.max(output.tolerance, 1e-9);
       const unit = getUnitLabel(output.quantity, unitSystem, output.customUnit);
 
-      if (absStud >= 3.5 && absLoo >= 0.75 * tol) {
+      // A run that is alone at the edge of the explored region (high leverage) is the only
+      // evidence for that corner; it is far more often real curvature than a typo, so it is
+      // reported as a warning that asks for a repeat instead of an error.
+      const loneEdgeRun = tr.leverage >= 0.5;
+      if (absStud >= 3.5 && absLoo >= 0.75 * tol && !loneEdgeRun) {
         findings.push({
           id: `outlier-err-${output.id}-${tr.trialId}`,
           severity: 'error',
@@ -340,6 +388,18 @@ export function runDataHealthAudit(
           detail: `Observed ${formatValue(tr.observed, output.quantity, unitSystem)} ${unit} vs. predicted ${formatValue(tr.predicted, output.quantity, unitSystem)} ${unit} (LOO error ${formatDelta(tr.looResidual, output.quantity, unitSystem)} ${unit}, ${absStud.toFixed(1)}σ).`,
           suggestion:
             'Inspect this trial for a measurement typo, part defect, or unlogged press event — or exclude it from modeling.',
+          trialIds: [tr.trialId],
+          outputIds: [output.id],
+          metricLabel: `${absStud.toFixed(1)}σ`,
+        });
+      } else if (absStud >= 3.5 && absLoo >= 0.75 * tol && loneEdgeRun) {
+        findings.push({
+          id: `outlier-edge-${output.id}-${tr.trialId}`,
+          severity: 'warning',
+          category: 'outlier',
+          title: `T${tr.trialNumber} doesn't fit the trend, and it's the only run near its settings`,
+          detail: `Observed ${formatValue(tr.observed, output.quantity, unitSystem)} ${unit} vs. ${formatValue(tr.predicted, output.quantity, unitSystem)} ${unit} predicted from the other runs. With no nearby runs, the model can't tell a bad reading from a real effect at these settings.`,
+          suggestion: `Repeat T${tr.trialNumber}'s settings (or run one step inside them) to confirm before trusting or excluding it.`,
           trialIds: [tr.trialId],
           outputIds: [output.id],
           metricLabel: `${absStud.toFixed(1)}σ`,
@@ -556,6 +616,26 @@ export function runDataHealthAudit(
   if (n >= 2 && activeParams.length > 0) {
     for (const output of job.outputs) {
       const threshold = Math.max(output.tolerance * 1.25, 1e-6);
+      const pe = computePureError(activeTrials, activeParams, output.id);
+      if (pe.sd !== null && pe.df >= 2) {
+        const unit = getUnitLabel(output.quantity, unitSystem, output.customUnit);
+        const sdDisp = formatDelta(pe.sd, output.quantity, unitSystem).replace(/^\+/, '');
+        const tolDisp = formatDelta(output.tolerance, output.quantity, unitSystem).replace(/^\+/, '');
+        const share = (2 * pe.sd) / Math.max(output.tolerance, 1e-12);
+        findings.push({
+          id: `noise-${output.id}`,
+          severity: share >= 1 ? 'warning' : 'info',
+          category: 'repeatability',
+          title: `Run-to-run noise on ${output.shortName}: ±${sdDisp} ${unit} (1σ)`,
+          detail: `${pe.groupCount} ${pe.groupCount === 1 ? 'set' : 'sets'} of repeated runs (${pe.df + pe.groupCount} runs) show a standard deviation of ${sdDisp} ${unit} at identical settings. ±2σ is ${Math.round(share * 100)}% of the ±${tolDisp} ${unit} tolerance.`,
+          suggestion:
+            share >= 1
+              ? 'Process or gauge noise alone can push parts out of tolerance. Check gauge repeatability, cushion stability, and material condition, and judge setting changes by the average of 3+ shots.'
+              : 'Judge setting changes by the average of several shots; single-shot differences smaller than about 2σ are likely noise.',
+          outputIds: [output.id],
+          metricLabel: `σ ${sdDisp} ${unit}`,
+        });
+      }
       const noisyPairs: Array<{
         ti: TrialRun;
         tj: TrialRun;
@@ -583,6 +663,8 @@ export function runDataHealthAudit(
             count++;
           }
           if (count === 0) continue;
+          // Exact repeats are summarised by the run-to-run noise finding above
+          if (settingsKey(ti, activeParams) === settingsKey(tj, activeParams)) continue;
           const rmsDist = Math.sqrt(distSq / count);
           if (rmsDist <= 0.04) {
             const diff = Math.abs(yi - yj);
@@ -620,6 +702,8 @@ export function runDataHealthAudit(
     );
   }
 
+  collapseRepeatedFindings(findings, activeTrials);
+
   // Sort findings: error -> warning -> info, then category
   findings.sort((a, b) => {
     const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
@@ -651,7 +735,9 @@ export function runDataHealthAudit(
   const errorCount = findings.filter((f) => f.severity === 'error').length;
   const warningCount = findings.filter((f) => f.severity === 'warning').length;
   const infoCount = findings.filter((f) => f.severity === 'info').length;
-  const healthScore = Math.max(0, 100 - errorCount * 25 - warningCount * 10 - infoCount * 3);
+  // Info findings are context, not problems, so they don't lower the score. Repeated
+  // per-trial findings are already collapsed into one, so a large dataset isn't punished for size.
+  const healthScore = Math.max(0, 100 - errorCount * 20 - warningCount * 5);
   const status: DataHealthReport['status'] =
     errorCount > 0 || warningCount >= 3 ? 'issues' : warningCount > 0 ? 'caution' : 'healthy';
 

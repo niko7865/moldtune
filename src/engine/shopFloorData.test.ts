@@ -151,4 +151,17 @@ describe('real-world shaped data', () => {
       }
     }
   });
+
+  it('keeps model-driven moves close to the range that was actually run', () => {
+    const job = buildJob();
+    for (const mode of ['single', 'multi'] as const) {
+      const rec = runOptimization(job, { mode, maxStepFraction: 1 });
+      for (const p of job.parameters.filter((x) => x.active)) {
+        const vals = job.trials.map((t) => t.params[p.id]);
+        const margin = (p.max - p.min) * 0.1 + 1e-9;
+        expect(rec.recommendedParams[p.id]).toBeGreaterThanOrEqual(Math.min(...vals) - margin);
+        expect(rec.recommendedParams[p.id]).toBeLessThanOrEqual(Math.max(...vals) + margin);
+      }
+    }
+  });
 });

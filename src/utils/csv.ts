@@ -1,6 +1,16 @@
 import { DEFECT_CATALOG } from '../data/presets';
-import { DefectType, MoldingJob, TrialRun, UnitSystem } from '../types/molding';
-import { formatValue, fromDisplayValue, getUnitLabel } from './units';
+import {
+  DefectType,
+  GoalType,
+  MoldingJob,
+  ProcessParameter,
+  ResponseCategory,
+  TargetOutput,
+  TrialRun,
+  UnitQuantity,
+  UnitSystem,
+} from '../types/molding';
+import { formatValue, fromDisplayDelta, fromDisplayValue, getUnitLabel } from './units';
 
 export type ColumnTarget =
   | { kind: 'ignore' }
@@ -8,7 +18,9 @@ export type ColumnTarget =
   | { kind: 'defects' }
   | { kind: 'notes' }
   | { kind: 'param'; id: string }
-  | { kind: 'output'; id: string };
+  | { kind: 'output'; id: string }
+  /** Create a new result (target output) on the job from this column */
+  | { kind: 'newOutput' };
 
 export interface ParsedTabularData {
   delimiter: string;
@@ -182,6 +194,11 @@ export function autoMapColumns(headers: string[], job: MoldingJob): ColumnTarget
       }
     }
 
+    if (looksLikeResultHeader(rawHeader) && !usedTargets.has(`new:${norm}`)) {
+      usedTargets.add(`new:${norm}`);
+      return { kind: 'newOutput' };
+    }
+
     return { kind: 'ignore' };
   });
 }
@@ -292,10 +309,12 @@ export function buildTrialsFromParsedRows(
       }
     });
 
-    const missingOutput = job.outputs.some((o) => !Number.isFinite(outputs[o.id]));
-    if (!hasNumericData || missingOutput) {
+    const missing = job.outputs.filter((o) => !Number.isFinite(outputs[o.id]));
+    if (!hasNumericData || missing.length > 0) {
       skippedCount++;
-      warnings.push(`Row ${rowIdx + 2} skipped (missing required target output value).`);
+      warnings.push(
+        `Row ${rowIdx + 2} skipped (no value for ${missing.map((o) => o.name).join(', ') || 'any column'}).`
+      );
       return;
     }
 
@@ -396,4 +415,187 @@ export function parseJobFromJson(raw: string): MoldingJob {
     outputs: parsed.outputs,
     trials: parsed.trials,
   };
+}
+
+
+const US_UNIT_TOKENS = ['psi', 'kpsi', 'f', '°f', 'degf', 'deg f', 'in', 'in/s', 'ips', 'inch', 'inches', 'oz', 'lb', 'lbs', 'ton', 'tons'];
+const SI_UNIT_TOKENS = ['bar', 'mpa', 'kpa', 'c', '°c', 'degc', 'deg c', 'mm', 'mm/s', 'cm', 'g', 'kg', 'kn'];
+
+/**
+ * Guesses the unit system from units written in headers, e.g. "Melt Temp (F)" or
+ * "Hold Pressure [bar]". Returns null when the headers carry no clear signal.
+ */
+export function detectUnitSystemFromHeaders(headers: string[]): UnitSystem | null {
+  let us = 0;
+  let si = 0;
+  for (const h of headers) {
+    const groups = h.match(/\(([^)]*)\)|\[([^\]]*)\]/g) ?? [];
+    for (const g of groups) {
+      const tokens = g
+        .slice(1, -1)
+        .toLowerCase()
+        .split(/[,;]/)
+        .flatMap((part) => {
+          const t = part.trim();
+          // Keep "in/s" style tokens whole, and also check the last word ("plastic pressure, psi")
+          const words = t.split(/\s+/);
+          return [t, words[words.length - 1]];
+        });
+      if (tokens.some((t) => US_UNIT_TOKENS.includes(t))) us++;
+      else if (tokens.some((t) => SI_UNIT_TOKENS.includes(t))) si++;
+    }
+  }
+  if (us > 0 && si === 0) return 'US';
+  if (si > 0 && us === 0) return 'SI';
+  if (us >= 2 * si && us > 0) return 'US';
+  if (si >= 2 * us && si > 0) return 'SI';
+  return null;
+}
+
+const RESULT_HEADER_HINTS: Array<{ re: RegExp; category: ResponseCategory; quantity: UnitQuantity; goal: GoalType }> = [
+  { re: /flat|warp|bow|twist/, category: 'warpage', quantity: 'distance', goal: 'minimize' },
+  { re: /weight|mass/, category: 'part_weight', quantity: 'weight', goal: 'target' },
+  { re: /cycle/, category: 'cycle_time', quantity: 'time', goal: 'minimize' },
+  { re: /\b(id|od|dia|diameter|length|width|height|thickness|dimension|dim|bore|wall)\b/, category: 'dimension', quantity: 'distance', goal: 'target' },
+];
+
+/** True when a header looks like a measured part result rather than a machine setting. */
+export function looksLikeResultHeader(header: string): boolean {
+  const norm = normalizeHeader(header);
+  return RESULT_HEADER_HINTS.some((h) => h.re.test(norm));
+}
+
+function slugify(text: string): string {
+  return (
+    text
+      .toLowerCase()
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '') || 'result'
+  );
+}
+
+/**
+ * Builds a new target output from an imported column, guessing category and goal from the
+ * header and a starting target/tolerance from the data (median and spread). The user is
+ * expected to confirm the target in Job Setup.
+ */
+export function buildOutputFromColumn(
+  header: string,
+  rawValues: string[],
+  csvUnitSystem: UnitSystem,
+  existingIds: string[]
+): TargetOutput {
+  const norm = normalizeHeader(header);
+  const hint = RESULT_HEADER_HINTS.find((h) => h.re.test(norm));
+  const category = hint?.category ?? 'custom';
+  const quantity = hint?.quantity ?? 'custom';
+  const goal = hint?.goal ?? 'target';
+
+  const values = rawValues
+    .filter((v) => v.trim() !== '')
+    .map((v) => Number(v.trim()))
+    .filter((v) => Number.isFinite(v));
+  const sorted = [...values].sort((a, b) => a - b);
+  const median = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 1;
+  const mean = values.length ? values.reduce((a, b) => a + b, 0) / values.length : median;
+  const sd = values.length > 1
+    ? Math.sqrt(values.reduce((a, v) => a + (v - mean) * (v - mean), 0) / (values.length - 1))
+    : Math.abs(median) * 0.05 || 1;
+
+  const name = header.replace(/\([^)]*\)|\[[^\]]*\]/g, '').trim() || 'Result';
+  let id = slugify(header);
+  while (existingIds.includes(id)) id = `${id}_2`;
+
+  return {
+    id,
+    name,
+    shortName: name.slice(0, 12),
+    category,
+    quantity,
+    customUnit: quantity === 'custom' ? '' : undefined,
+    goal,
+    target: fromDisplayValue(median, quantity, csvUnitSystem),
+    tolerance: Math.max(1e-6, fromDisplayDelta(sd || 1, quantity, csvUnitSystem)),
+    weight: 1,
+  };
+}
+
+export interface ImportPlan {
+  /** Job as it should look for building trials (new outputs added, unused defaults dropped) */
+  job: MoldingJob;
+  /** Mappings with newOutput resolved to concrete output ids */
+  mappings: ColumnTarget[];
+  newOutputs: TargetOutput[];
+  droppedOutputIds: string[];
+  paramsToActivate: string[];
+}
+
+/**
+ * Resolves "new result" columns into outputs, and when the job has no trials yet drops
+ * default outputs that no column feeds (otherwise every row would be rejected).
+ */
+export function planImport(
+  job: MoldingJob,
+  headers: string[],
+  rows: string[][],
+  mappings: ColumnTarget[],
+  csvUnitSystem: UnitSystem
+): ImportPlan {
+  const newOutputs: TargetOutput[] = [];
+  const resolved: ColumnTarget[] = mappings.map((m, idx) => {
+    if (m.kind !== 'newOutput') return m;
+    const out = buildOutputFromColumn(
+      headers[idx] ?? `Result ${idx + 1}`,
+      rows.map((r) => r[idx] ?? ''),
+      csvUnitSystem,
+      [...job.outputs.map((o) => o.id), ...newOutputs.map((o) => o.id)]
+    );
+    newOutputs.push(out);
+    return { kind: 'output', id: out.id };
+  });
+
+  const fedOutputIds = new Set(
+    resolved.filter((m): m is { kind: 'output'; id: string } => m.kind === 'output').map((m) => m.id)
+  );
+  const droppedOutputIds =
+    job.trials.length === 0 && fedOutputIds.size > 0
+      ? job.outputs.filter((o) => !fedOutputIds.has(o.id)).map((o) => o.id)
+      : [];
+
+  const paramsToActivate = job.parameters
+    .filter((p) => !p.active && resolved.some((m) => m.kind === 'param' && m.id === p.id))
+    .map((p) => p.id);
+
+  return {
+    job: {
+      ...job,
+      outputs: [...job.outputs.filter((o) => !droppedOutputIds.includes(o.id)), ...newOutputs],
+    },
+    mappings: resolved,
+    newOutputs,
+    droppedOutputIds,
+    paramsToActivate,
+  };
+}
+
+/**
+ * Returns widened [min, max] for parameters whose imported values fall outside the current
+ * window, so the model and recommendations work in the region that was actually run.
+ */
+export function computeBoundsToCoverTrials(
+  parameters: ProcessParameter[],
+  trials: TrialRun[]
+): Record<string, { min: number; max: number }> {
+  const changes: Record<string, { min: number; max: number }> = {};
+  for (const p of parameters) {
+    const vals = trials.map((t) => t.params[p.id]).filter((v): v is number => Number.isFinite(v));
+    if (vals.length === 0) continue;
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    if (lo < p.min - 1e-9 || hi > p.max + 1e-9) {
+      changes[p.id] = { min: Math.min(p.min, lo), max: Math.max(p.max, hi) };
+    }
+  }
+  return changes;
 }
