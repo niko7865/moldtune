@@ -1,6 +1,7 @@
 node_modules/
 dist/
-dist-single/
+dist-single/*
+!dist-single/mold-optimizer.html
 *.local
 *.log
 .DS_Store
