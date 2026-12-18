@@ -7,7 +7,7 @@ import {
 } from '../types/molding';
 import { dot, invertMatrix, matMul, matVecMul, transpose } from './linalg';
 
-const NON_NEGATIVE_CATEGORIES = new Set(['part_weight', 'dimension', 'warpage', 'cycle_time']);
+export const NON_NEGATIVE_CATEGORIES = new Set(['part_weight', 'dimension', 'warpage', 'cycle_time']);
 
 const LAMBDA_GRID = [0.005, 0.02, 0.08, 0.3, 1.0, 3.0];
 

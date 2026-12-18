@@ -246,6 +246,34 @@ describe('Offline Data Health & Bias Audit (diagnostics)', () => {
     expect(repFinding?.trialIds).toEqual(expect.arrayContaining(['rep-1', 'rep-2']));
   });
 
+  it('detects repeatability noise on an exact 2-run duplicate pair (df = 1)', () => {
+    const trials: TrialRun[] = [
+      {
+        id: 'dup-1',
+        trialNumber: 1,
+        timestamp: '',
+        params: { hold_pressure: 600, hold_time: 6.0 },
+        outputs: { part_weight: 39.75 },
+        defects: [],
+        notes: '',
+      },
+      {
+        id: 'dup-2',
+        trialNumber: 2,
+        timestamp: '',
+        params: { hold_pressure: 600, hold_time: 6.0 },
+        outputs: { part_weight: 40.35 },
+        defects: [],
+        notes: '',
+      },
+    ];
+
+    const report = runDataHealthAudit(makeSyntheticJob(trials), undefined, 'SI');
+    const repFinding = report.findings.find((f) => f.category === 'repeatability');
+    expect(repFinding).toBeDefined();
+    expect(repFinding?.trialIds).toEqual(expect.arrayContaining(['dup-1', 'dup-2']));
+  });
+
   it('flags severe bounds / unit-scale errors (e.g. °F typed as °C)', () => {
     const trials: TrialRun[] = [
       {

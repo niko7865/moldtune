@@ -25,7 +25,6 @@ function encodeTarget(t: ColumnTarget): string {
   if (t.kind === 'param') return `param:${t.id}`;
   if (t.kind === 'output') return `output:${t.id}`;
   return t.kind;
-
 }
 
 function decodeTarget(val: string): ColumnTarget {
@@ -45,8 +44,14 @@ export function CsvImportModal({ open, onClose }: Props) {
     updateActiveJob,
     setActiveTab,
   } = useJobStore();
+  const [rawText, setRawText] = useState('');
+  const [csvUnits, setCsvUnits] = useState<UnitSystem>(unitSystem);
+  const [manualMappings, setManualMappings] = useState<ColumnTarget[] | null>(null);
   const [widenBounds, setWidenBounds] = useState(true);
   const [detectedUnits, setDetectedUnits] = useState<UnitSystem | null>(null);
+  const [aiMappingBusy, setAiMappingBusy] = useState(false);
+  const [aiMappingInfo, setAiMappingInfo] = useState<string | null>(null);
+  const [aiMappingError, setAiMappingError] = useState<string | null>(null);
 
   /** Sets the raw text and, when the headers say which units they use, switches the units toggle. */
   const loadText = (text: string) => {
@@ -55,12 +60,6 @@ export function CsvImportModal({ open, onClose }: Props) {
     setDetectedUnits(detected);
     if (detected) setCsvUnits(detected);
   };
-  const [rawText, setRawText] = useState('');
-  const [csvUnits, setCsvUnits] = useState<UnitSystem>(unitSystem);
-  const [manualMappings, setManualMappings] = useState<ColumnTarget[] | null>(null);
-  const [aiMappingBusy, setAiMappingBusy] = useState(false);
-  const [aiMappingInfo, setAiMappingInfo] = useState<string | null>(null);
-  const [aiMappingError, setAiMappingError] = useState<string | null>(null);
 
   const buildExamplePaste = () => {
     const activeParams = activeJob.parameters.filter((p) => p.active);
@@ -97,8 +96,8 @@ export function CsvImportModal({ open, onClose }: Props) {
     if (manualMappings && manualMappings.length === parsed.headers.length) {
       return manualMappings;
     }
-    return autoMapColumns(parsed.headers, activeJob);
-  }, [manualMappings, parsed.headers, activeJob]);
+    return autoMapColumns(parsed.headers, activeJob, parsed.rows);
+  }, [manualMappings, parsed.headers, parsed.rows, activeJob]);
 
   const nextTrialNum = useMemo(
     () => activeJob.trials.reduce((m, t) => Math.max(m, t.trialNumber), 0) + 1,
@@ -126,15 +125,13 @@ export function CsvImportModal({ open, onClose }: Props) {
     [plan.job.parameters, preview.trials]
   );
 
-  /** The job as it will look after import (outputs, activated params, widened bounds). */
-  const jobAfterImport = useMemo(() => {
-    const parameters = plan.job.parameters.map((p) => {
-      const active = p.active || plan.paramsToActivate.includes(p.id);
-      const b = widenBounds ? boundsChanges[p.id] : undefined;
-      return b ? { ...p, active, min: b.min, max: b.max } : { ...p, active };
-    });
+  const jobBeforeWidening = useMemo(() => {
+    const parameters = plan.job.parameters.map((p) => ({
+      ...p,
+      active: p.active || plan.paramsToActivate.includes(p.id),
+    }));
     return { ...plan.job, parameters };
-  }, [plan, widenBounds, boundsChanges]);
+  }, [plan]);
 
   const importAudit = useMemo(() => {
     if (parsed.rows.length === 0) {
@@ -144,10 +141,24 @@ export function CsvImportModal({ open, onClose }: Props) {
       parsed.rows,
       plan.mappings,
       preview.trials,
-      jobAfterImport,
-      csvUnits
+      jobBeforeWidening,
+      csvUnits,
+      {
+        headers: parsed.headers,
+        suppressOobWarning: widenBounds,
+      }
     );
-  }, [parsed.rows, plan.mappings, preview.trials, jobAfterImport, csvUnits]);
+  }, [parsed.rows, parsed.headers, plan.mappings, preview.trials, jobBeforeWidening, csvUnits, widenBounds]);
+
+  /** The job as it will look after import (outputs, activated params, widened bounds). */
+  const jobAfterImport = useMemo(() => {
+    const shouldWiden = widenBounds && importAudit.suggestedUnitSystem === null;
+    const parameters = jobBeforeWidening.parameters.map((p) => {
+      const b = shouldWiden ? boundsChanges[p.id] : undefined;
+      return b ? { ...p, min: b.min, max: b.max } : p;
+    });
+    return { ...jobBeforeWidening, parameters };
+  }, [jobBeforeWidening, widenBounds, boundsChanges, importAudit.suggestedUnitSystem]);
 
   const unfedOutputs = plan.job.outputs.filter(
     (o) => !plan.mappings.some((m) => m.kind === 'output' && m.id === o.id)
@@ -222,6 +233,10 @@ export function CsvImportModal({ open, onClose }: Props) {
     onClose();
     setRawText('');
     setManualMappings(null);
+    setDetectedUnits(null);
+    setWidenBounds(true);
+    setAiMappingInfo(null);
+    setAiMappingError(null);
     setActiveTab('trials');
   };
 
@@ -259,6 +274,9 @@ export function CsvImportModal({ open, onClose }: Props) {
                 onClick={() => {
                   setRawText(buildExamplePaste());
                   setManualMappings(null);
+                  setDetectedUnits(null);
+                  setAiMappingInfo(null);
+                  setAiMappingError(null);
                 }}
               >
                 Load Example Paste
@@ -273,14 +291,20 @@ export function CsvImportModal({ open, onClose }: Props) {
                 <button
                   type="button"
                   className={`segmented-btn ${csvUnits === 'SI' ? 'active' : ''}`}
-                  onClick={() => setCsvUnits('SI')}
+                  onClick={() => {
+                    setCsvUnits('SI');
+                    setDetectedUnits(null);
+                  }}
                 >
                   Metric (SI)
                 </button>
                 <button
                   type="button"
                   className={`segmented-btn ${csvUnits === 'US' ? 'active' : ''}`}
-                  onClick={() => setCsvUnits('US')}
+                  onClick={() => {
+                    setCsvUnits('US');
+                    setDetectedUnits(null);
+                  }}
                 >
                   US Customary
                 </button>
@@ -426,7 +450,10 @@ export function CsvImportModal({ open, onClose }: Props) {
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        onClick={() => setCsvUnits(importAudit.suggestedUnitSystem!)}
+                        onClick={() => {
+                          setCsvUnits(importAudit.suggestedUnitSystem!);
+                          setDetectedUnits(null);
+                        }}
                       >
                         Switch to{' '}
                         {importAudit.suggestedUnitSystem === 'US'

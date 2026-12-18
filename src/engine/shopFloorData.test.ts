@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultParameters } from '../data/presets';
 import { MoldingJob, TargetOutput, TrialRun } from '../types/molding';
-import { runOptimization } from './optimizer';
+import { evaluateCandidate, evaluateWhatIf, runOptimization } from './optimizer';
 import { computePureError, fitRidgeModel } from './regression';
 
 /**
@@ -163,5 +163,31 @@ describe('real-world shaped data', () => {
         expect(rec.recommendedParams[p.id]).toBeLessThanOrEqual(Math.max(...vals) + margin);
       }
     }
+  });
+
+  it('never returns a negative physical prediction after adding a negative anchorOffset', () => {
+    const job = buildJob();
+    const activeParams = job.parameters.filter((p) => p.active);
+    const model = fitRidgeModel(job.trials, activeParams, FLATNESS);
+    const ev = evaluateCandidate(
+      { hold_pressure: 5, hold_time: 7, melt_temp: 238, mold_temp: 43 },
+      { flatness: model },
+      [FLATNESS],
+      [],
+      activeParams,
+      job.trials[0],
+      { flatness: -100 }
+    );
+    expect(ev.predictions[0].predictedMean).toBe(0);
+  });
+
+  it('keeps Optimize and What-If predictions consistent using the same anchor bias offset', () => {
+    const job = buildJob();
+    const rec = runOptimization(job, { mode: 'multi', maxStepFraction: 0.25 });
+    const whatIf = evaluateWhatIf(job, rec.recommendedParams);
+    expect(whatIf.predictions[0].predictedMean).toBeCloseTo(
+      rec.predictions[0].predictedMean,
+      9
+    );
   });
 });

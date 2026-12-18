@@ -21,7 +21,13 @@ import {
   penalizedObjective,
 } from './desirability';
 import { computeHeuristicCandidates } from './physics';
-import { fitRidgeModel, FittedTargetModel, normalizeParamValue, settingsKey } from './regression';
+import {
+  fitRidgeModel,
+  FittedTargetModel,
+  NON_NEGATIVE_CATEGORIES,
+  normalizeParamValue,
+  settingsKey,
+} from './regression';
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -183,6 +189,9 @@ export function evaluateCandidate(
     if (anchorOffsets && Number.isFinite(anchorOffsets[out.id])) {
       pred.mean += anchorOffsets[out.id];
     }
+    if (NON_NEGATIVE_CATEGORIES.has(out.category)) {
+      pred.mean = Math.max(0, pred.mean);
+    }
     const d = computeTargetDesirability(pred.mean, out);
     dMap[out.id] = d;
     predictions.push({
@@ -286,6 +295,32 @@ export function fitJobModels(job: MoldingJob): {
   return { activeParams, activeTrials, defectiveTrials, models };
 }
 
+/**
+ * Computes shrunk local bias offsets so model predictions align with the anchor's measured
+ * result (pooled over repeats) while shrinking single shots halfway toward the raw fit.
+ */
+function computeAnchorOffsets(
+  anchor: TrialRun | null,
+  replicateCount: number,
+  currentParams: Record<string, number>,
+  outputs: TargetOutput[],
+  models: Record<string, FittedTargetModel>,
+  activeTrialCount: number
+): Record<string, number> {
+  const anchorOffsets: Record<string, number> = {};
+  if (anchor && activeTrialCount >= 2) {
+    const w = replicateCount / (replicateCount + 1);
+    for (const out of outputs) {
+      const measured = anchor.outputs[out.id];
+      const model = models[out.id];
+      if (!model || !Number.isFinite(measured) || model.variedParamIds.length === 0) continue;
+      const raw = model.predict(currentParams).mean;
+      anchorOffsets[out.id] = w * (measured - raw);
+    }
+  }
+  return anchorOffsets;
+}
+
 export function runOptimization(
   job: MoldingJob,
   settings: OptimizationSettings
@@ -295,21 +330,16 @@ export function runOptimization(
   const { anchor, bestClean, replicateCount } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
   const currentParams = buildBaselineParams(activeParams, anchor);
 
-  // Local bias correction: shift each model so it agrees with the anchor's measured result
-  // (pooled over repeats). Shrunk toward the raw model for single shots, since one noisy
-  // measurement should not fully override the fit. This keeps every recommendation honest
-  // relative to what was actually measured: a positive predicted gain means better than the anchor.
-  const anchorOffsets: Record<string, number> = {};
-  if (anchor && activeTrials.length >= 2) {
-    const w = replicateCount / (replicateCount + 1);
-    for (const out of job.outputs) {
-      const measured = anchor.outputs[out.id];
-      const model = models[out.id];
-      if (!model || !Number.isFinite(measured) || model.variedParamIds.length === 0) continue;
-      const raw = model.predict(currentParams).mean;
-      anchorOffsets[out.id] = w * (measured - raw);
-    }
-  }
+  // Local bias correction: shift each model toward the anchor's measured result
+  // (pooled over repeats), shrunk by w = k/(k+1) so a single noisy shot only pulls halfway.
+  const anchorOffsets = computeAnchorOffsets(
+    anchor,
+    replicateCount,
+    currentParams,
+    job.outputs,
+    models,
+    activeTrials.length
+  );
 
   // Union of varied parameters across all outputs
   const variedSet = new Set<string>();
@@ -656,7 +686,7 @@ export function runOptimization(
   }
 
   // Final evaluation of the recommended setpoint
-  const recEval = evaluateCandidate(
+  let recEval = evaluateCandidate(
     recommendedParams,
     models,
     job.outputs,
@@ -674,6 +704,11 @@ export function runOptimization(
   }
   const changedAny = activeParams.some((p) => Math.abs(recommendedParams[p.id] - currentParams[p.id]) > 1e-9);
   if (changedAny && anchor && confidenceLevel !== 'heuristic') {
+    if (!anchorHasDefects && recEval.penalizedScore < anchorMeasuredScore - 1e-6) {
+      rationale.push(
+        `Note: Trial #${anchor.trialNumber}'s measured score (${(anchorMeasuredScore * 100).toFixed(0)}%) exceeds the bias-shrunk prediction here; verify with 3+ repeats before changing settings.`
+      );
+    }
     const withinNoise = recEval.predictions.filter((pr) => {
       const measured = anchor.outputs[pr.outputId];
       return Number.isFinite(measured) && Math.abs(pr.predictedMean - measured) < pr.uncertainty;
@@ -759,14 +794,24 @@ export function evaluateWhatIf(
   candidateParams: Record<string, number>
 ): EvaluatedPoint {
   const { activeParams, activeTrials, defectiveTrials, models } = fitJobModels(job);
-  const { anchor } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
+  const { anchor, replicateCount } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
+  const baseline = buildBaselineParams(activeParams, anchor);
+  const anchorOffsets = computeAnchorOffsets(
+    anchor,
+    replicateCount,
+    baseline,
+    job.outputs,
+    models,
+    activeTrials.length
+  );
   return evaluateCandidate(
     candidateParams,
     models,
     job.outputs,
     defectiveTrials,
     activeParams,
-    anchor
+    anchor,
+    anchorOffsets
   );
 }
 
@@ -781,20 +826,34 @@ export function computeResponseSlice(
   const output = job.outputs.find((o) => o.id === outputId);
   if (!param || !output) return [];
 
-  const { models } = fitJobModels(job);
+  const { activeParams, activeTrials, models } = fitJobModels(job);
   const model = models[outputId];
   if (!model) return [];
 
-  const nonNegative = ['part_weight', 'dimension', 'warpage', 'cycle_time'].includes(output.category);
+  const { anchor, replicateCount } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
+  const anchorBaseline = buildBaselineParams(activeParams, anchor);
+  const anchorOffsets = computeAnchorOffsets(
+    anchor,
+    replicateCount,
+    anchorBaseline,
+    job.outputs,
+    models,
+    activeTrials.length
+  );
+  const offset = anchorOffsets[outputId] ?? 0;
+
+  const nonNegative = NON_NEGATIVE_CATEGORIES.has(output.category);
   const points: ResponseSlicePoint[] = [];
   for (let i = 0; i < steps; i++) {
     const val = param.min + (i / (steps - 1)) * (param.max - param.min);
     const pred = model.predict({ ...baselineParams, [paramId]: val });
+    const shiftedMean = pred.mean + offset;
+    const mean = nonNegative ? Math.max(0, shiftedMean) : shiftedMean;
     points.push({
       paramValue: val,
-      predictedMean: pred.mean,
-      lowerBand: nonNegative ? Math.max(0, pred.mean - pred.stdError) : pred.mean - pred.stdError,
-      upperBand: pred.mean + pred.stdError,
+      predictedMean: mean,
+      lowerBand: nonNegative ? Math.max(0, mean - pred.stdError) : mean - pred.stdError,
+      upperBand: mean + pred.stdError,
     });
   }
   return points;
@@ -811,7 +870,17 @@ export function computeOperatingWindowGrid(
   const yParam = job.parameters.find((p) => p.id === yParamId);
   if (!xParam || !yParam || xParamId === yParamId) return null;
 
-  const { activeParams, defectiveTrials, models } = fitJobModels(job);
+  const { activeParams, activeTrials, defectiveTrials, models } = fitJobModels(job);
+  const { anchor, replicateCount } = selectAnchorTrial(activeTrials, job.outputs, activeParams);
+  const anchorBaseline = buildBaselineParams(activeParams, anchor);
+  const anchorOffsets = computeAnchorOffsets(
+    anchor,
+    replicateCount,
+    anchorBaseline,
+    job.outputs,
+    models,
+    activeTrials.length
+  );
 
   const xValues: number[] = [];
   const yValues: number[] = [];
@@ -829,7 +898,15 @@ export function computeOperatingWindowGrid(
         [xParamId]: xValues[xi],
         [yParamId]: yValues[yi],
       };
-      const ev = evaluateCandidate(cand, models, job.outputs, defectiveTrials, activeParams);
+      const ev = evaluateCandidate(
+        cand,
+        models,
+        job.outputs,
+        defectiveTrials,
+        activeParams,
+        anchor,
+        anchorOffsets
+      );
       row.push({
         xValue: xValues[xi],
         yValue: yValues[yi],

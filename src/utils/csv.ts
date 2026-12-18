@@ -128,10 +128,29 @@ function normalizeHeader(h: string): string {
     .trim();
 }
 
-export function autoMapColumns(headers: string[], job: MoldingJob): ColumnTarget[] {
+function isColumnMostlyNumeric(rows: string[][], colIdx: number): boolean {
+  let nonEmpty = 0;
+  let numeric = 0;
+  const limit = Math.min(rows.length, 20);
+  for (let r = 0; r < limit; r++) {
+    const raw = (rows[r]?.[colIdx] ?? '').trim();
+    if (!raw) continue;
+    nonEmpty++;
+    if (Number.isFinite(Number(raw))) {
+      numeric++;
+    }
+  }
+  return nonEmpty > 0 && numeric / nonEmpty >= 0.5;
+}
+
+export function autoMapColumns(
+  headers: string[],
+  job: MoldingJob,
+  sampleRows?: string[][]
+): ColumnTarget[] {
   const usedTargets = new Set<string>();
 
-  return headers.map((rawHeader) => {
+  return headers.map((rawHeader, colIdx) => {
     const norm = normalizeHeader(rawHeader);
     if (!norm) return { kind: 'ignore' };
 
@@ -194,7 +213,11 @@ export function autoMapColumns(headers: string[], job: MoldingJob): ColumnTarget
       }
     }
 
-    if (looksLikeResultHeader(rawHeader) && !usedTargets.has(`new:${norm}`)) {
+    if (
+      looksLikeResultHeader(rawHeader) &&
+      (!sampleRows || sampleRows.length === 0 || isColumnMostlyNumeric(sampleRows, colIdx)) &&
+      !usedTargets.has(`new:${norm}`)
+    ) {
       usedTargets.add(`new:${norm}`);
       return { kind: 'newOutput' };
     }
@@ -418,8 +441,45 @@ export function parseJobFromJson(raw: string): MoldingJob {
 }
 
 
-const US_UNIT_TOKENS = ['psi', 'kpsi', 'f', '°f', 'degf', 'deg f', 'in', 'in/s', 'ips', 'inch', 'inches', 'oz', 'lb', 'lbs', 'ton', 'tons'];
-const SI_UNIT_TOKENS = ['bar', 'mpa', 'kpa', 'c', '°c', 'degc', 'deg c', 'mm', 'mm/s', 'cm', 'g', 'kg', 'kn'];
+const US_UNIT_TOKENS = ['psi', 'f', '°f', 'degf', 'deg f', 'in', 'in/s', 'ips', 'inch', 'inches', 'oz'];
+const SI_UNIT_TOKENS = ['bar', 'c', '°c', 'degc', 'deg c', 'mm', 'mm/s', 'g'];
+const UNSUPPORTED_SCALE_TOKENS = ['mpa', 'kpa', 'kpsi', 'cm', 'kg', 'lb', 'lbs', 'ton', 'tons', 'kn'];
+
+function extractHeaderUnitTokens(header: string): string[] {
+  const groups = header.match(/\(([^)]*)\)|\[([^\]]*)\]/g) ?? [];
+  const out: string[] = [];
+  for (const g of groups) {
+    const tokens = g
+      .slice(1, -1)
+      .toLowerCase()
+      .split(/[,;]/)
+      .flatMap((part) => {
+        const t = part.trim();
+        const words = t.split(/\s+/);
+        return [t, words[words.length - 1]];
+      });
+    out.push(...tokens.filter(Boolean));
+  }
+  return out;
+}
+
+/**
+ * Flags headers containing unit scales that MoldTune does not automatically convert
+ * (e.g. MPa, kPa, kg, lb, cm, kpsi).
+ */
+export function detectUnsupportedUnitsInHeaders(
+  headers: string[]
+): Array<{ header: string; unit: string }> {
+  const found: Array<{ header: string; unit: string }> = [];
+  for (const header of headers) {
+    const tokens = extractHeaderUnitTokens(header);
+    const bad = tokens.find((t) => UNSUPPORTED_SCALE_TOKENS.includes(t));
+    if (bad) {
+      found.push({ header, unit: bad });
+    }
+  }
+  return found;
+}
 
 /**
  * Guesses the unit system from units written in headers, e.g. "Melt Temp (F)" or
@@ -429,21 +489,9 @@ export function detectUnitSystemFromHeaders(headers: string[]): UnitSystem | nul
   let us = 0;
   let si = 0;
   for (const h of headers) {
-    const groups = h.match(/\(([^)]*)\)|\[([^\]]*)\]/g) ?? [];
-    for (const g of groups) {
-      const tokens = g
-        .slice(1, -1)
-        .toLowerCase()
-        .split(/[,;]/)
-        .flatMap((part) => {
-          const t = part.trim();
-          // Keep "in/s" style tokens whole, and also check the last word ("plastic pressure, psi")
-          const words = t.split(/\s+/);
-          return [t, words[words.length - 1]];
-        });
-      if (tokens.some((t) => US_UNIT_TOKENS.includes(t))) us++;
-      else if (tokens.some((t) => SI_UNIT_TOKENS.includes(t))) si++;
-    }
+    const tokens = extractHeaderUnitTokens(h);
+    if (tokens.some((t) => US_UNIT_TOKENS.includes(t))) us++;
+    else if (tokens.some((t) => SI_UNIT_TOKENS.includes(t))) si++;
   }
   if (us > 0 && si === 0) return 'US';
   if (si > 0 && us === 0) return 'SI';
@@ -451,6 +499,9 @@ export function detectUnitSystemFromHeaders(headers: string[]): UnitSystem | nul
   if (si >= 2 * us && si > 0) return 'SI';
   return null;
 }
+
+const IDENTIFIER_HEADER_RE =
+  /\b(part|lot|batch|cavity|cav|operator|sample|serial|mold|machine|run|trial|job|item|order|shot|row)\s+id\b/i;
 
 const RESULT_HEADER_HINTS: Array<{ re: RegExp; category: ResponseCategory; quantity: UnitQuantity; goal: GoalType }> = [
   { re: /flat|warp|bow|twist/, category: 'warpage', quantity: 'distance', goal: 'minimize' },
@@ -462,6 +513,7 @@ const RESULT_HEADER_HINTS: Array<{ re: RegExp; category: ResponseCategory; quant
 /** True when a header looks like a measured part result rather than a machine setting. */
 export function looksLikeResultHeader(header: string): boolean {
   const norm = normalizeHeader(header);
+  if (IDENTIFIER_HEADER_RE.test(norm)) return false;
   return RESULT_HEADER_HINTS.some((h) => h.re.test(norm));
 }
 

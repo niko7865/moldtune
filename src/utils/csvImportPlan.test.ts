@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { createDefaultParameters } from '../data/presets';
+import { auditImportPreview } from '../engine/diagnostics';
 import { MoldingJob } from '../types/molding';
 import {
   autoMapColumns,
   buildTrialsFromParsedRows,
   computeBoundsToCoverTrials,
   detectUnitSystemFromHeaders,
+  detectUnsupportedUnitsInHeaders,
   parseTabularText,
   planImport,
 } from './csv';
@@ -89,5 +91,55 @@ describe('import planning for real-world spreadsheets', () => {
     expect(changes.hold_time.max).toBe(14);
     // Hold pressure 100 psi (~6.9 bar) is below the 300 bar default minimum
     expect(changes.hold_pressure.min).toBeLessThan(10);
+  });
+
+  it('does not auto-map identifier columns like Part ID / Lot ID as new numeric outputs', () => {
+    const job = emptyJob();
+    const csvWithIds = [
+      'Part ID,Lot ID,Hold Pressure (psi),Part Weight (oz)',
+      'LOT-A1,101,8700,0.88',
+      'LOT-A2,102,9000,0.89',
+    ].join('\n');
+    const parsed = parseTabularText(csvWithIds);
+    const maps = autoMapColumns(parsed.headers, job, parsed.rows);
+    expect(maps[0]).toEqual({ kind: 'ignore' });
+    expect(maps[1]).toEqual({ kind: 'ignore' });
+    expect(maps[2]).toEqual({ kind: 'param', id: 'hold_pressure' });
+    expect(maps[3]).toEqual({ kind: 'output', id: 'part_weight' });
+
+    const built = buildTrialsFromParsedRows(parsed.rows, maps, job, 'US', 1);
+    expect(built.skippedCount).toBe(0);
+    expect(built.trials).toHaveLength(2);
+  });
+
+  it('ignores unsupported scale tokens in detectUnitSystemFromHeaders and flags them separately', () => {
+    const headers = ['Hold Pressure (MPa)', 'Part Weight (kg)', 'Melt Temp (°C)'];
+    // MPa and kg are not converted by units.ts, so only °C contributes to SI detection
+    expect(detectUnitSystemFromHeaders(headers)).toBe('SI');
+    expect(detectUnitSystemFromHeaders(['Hold Pressure (MPa)', 'Part Weight (lb)'])).toBeNull();
+    const unsupported = detectUnsupportedUnitsInHeaders(headers);
+    expect(unsupported.map((u) => u.unit)).toEqual(['mpa', 'kg']);
+  });
+
+  it('still catches headerless US-as-SI unit mismatches when audited pre-widening with suppressOobWarning', () => {
+    const job = emptyJob();
+    const headerlessUnitsCsv = [
+      'Hold Pressure,Melt Temp,Part Weight',
+      '9000,460,0.88',
+      '9500,455,0.89',
+    ].join('\n');
+    const parsed = parseTabularText(headerlessUnitsCsv);
+    const maps = autoMapColumns(parsed.headers, job, parsed.rows);
+    const plan = planImport(job, parsed.headers, parsed.rows, maps, 'SI');
+    const built = buildTrialsFromParsedRows(parsed.rows, plan.mappings, plan.job, 'SI', 1);
+
+    const audit = auditImportPreview(parsed.rows, plan.mappings, built.trials, plan.job, 'SI', {
+      headers: parsed.headers,
+      suppressOobWarning: true,
+    });
+    expect(audit.suggestedUnitSystem).toBe('US');
+    expect(audit.findings.some((f) => f.id === 'import-unit-mismatch' && f.severity === 'error')).toBe(
+      true
+    );
   });
 });

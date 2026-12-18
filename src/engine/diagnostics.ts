@@ -12,7 +12,7 @@ import {
   UnitQuantity,
   UnitSystem,
 } from '../types/molding';
-import { ColumnTarget } from '../utils/csv';
+import { ColumnTarget, detectUnsupportedUnitsInHeaders } from '../utils/csv';
 import { formatDelta, formatValue, fromDisplayValue, getUnitLabel } from '../utils/units';
 import { invertMatrix } from './linalg';
 import { fitJobModels } from './optimizer';
@@ -363,7 +363,7 @@ export function runDataHealthAudit(
 
     const k =
       model.modelType === 'quadratic'
-        ? 1 + 2 * model.variedParamIds.length
+        ? 1 + model.variedParamIds.length + model.curvatureParamIds.length
         : 1 + model.variedParamIds.length;
     const highLevThreshold = Math.min(0.92, Math.max(0.75, (2.5 * k) / model.sampleCount));
 
@@ -378,7 +378,8 @@ export function runDataHealthAudit(
       // A run that is alone at the edge of the explored region (high leverage) is the only
       // evidence for that corner; it is far more often real curvature than a typo, so it is
       // reported as a warning that asks for a repeat instead of an error.
-      const loneEdgeRun = tr.leverage >= 0.5;
+      const loneEdgeRun =
+        tr.leverage >= Math.min(0.85, Math.max(0.5, (1.5 * k) / model.sampleCount));
       if (absStud >= 3.5 && absLoo >= 0.75 * tol && !loneEdgeRun) {
         findings.push({
           id: `outlier-err-${output.id}-${tr.trialId}`,
@@ -393,12 +394,13 @@ export function runDataHealthAudit(
           metricLabel: `${absStud.toFixed(1)}σ`,
         });
       } else if (absStud >= 3.5 && absLoo >= 0.75 * tol && loneEdgeRun) {
+        const looPred = tr.observed - tr.looResidual;
         findings.push({
           id: `outlier-edge-${output.id}-${tr.trialId}`,
           severity: 'warning',
           category: 'outlier',
           title: `T${tr.trialNumber} doesn't fit the trend, and it's the only run near its settings`,
-          detail: `Observed ${formatValue(tr.observed, output.quantity, unitSystem)} ${unit} vs. ${formatValue(tr.predicted, output.quantity, unitSystem)} ${unit} predicted from the other runs. With no nearby runs, the model can't tell a bad reading from a real effect at these settings.`,
+          detail: `Observed ${formatValue(tr.observed, output.quantity, unitSystem)} ${unit} vs. ${formatValue(looPred, output.quantity, unitSystem)} ${unit} predicted from the other runs. With no nearby runs, the model can't tell a bad reading from a real effect at these settings.`,
           suggestion: `Repeat T${tr.trialNumber}'s settings (or run one step inside them) to confirm before trusting or excluding it.`,
           trialIds: [tr.trialId],
           outputIds: [output.id],
@@ -617,7 +619,8 @@ export function runDataHealthAudit(
     for (const output of job.outputs) {
       const threshold = Math.max(output.tolerance * 1.25, 1e-6);
       const pe = computePureError(activeTrials, activeParams, output.id);
-      if (pe.sd !== null && pe.df >= 2) {
+      const emittedPooledNoise = pe.sd !== null && pe.df >= 2;
+      if (emittedPooledNoise && pe.sd !== null) {
         const unit = getUnitLabel(output.quantity, unitSystem, output.customUnit);
         const sdDisp = formatDelta(pe.sd, output.quantity, unitSystem).replace(/^\+/, '');
         const tolDisp = formatDelta(output.tolerance, output.quantity, unitSystem).replace(/^\+/, '');
@@ -663,8 +666,8 @@ export function runDataHealthAudit(
             count++;
           }
           if (count === 0) continue;
-          // Exact repeats are summarised by the run-to-run noise finding above
-          if (settingsKey(ti, activeParams) === settingsKey(tj, activeParams)) continue;
+          // Exact repeats are summarised above only when pooled noise (df >= 2) was emitted
+          if (emittedPooledNoise && settingsKey(ti, activeParams) === settingsKey(tj, activeParams)) continue;
           const rmsDist = Math.sqrt(distSq / count);
           if (rmsDist <= 0.04) {
             const diff = Math.abs(yi - yj);
@@ -762,13 +765,29 @@ export function auditImportPreview(
   mappings: ColumnTarget[],
   importedTrials: TrialRun[],
   job: MoldingJob,
-  csvUnitSystem: UnitSystem
+  csvUnitSystem: UnitSystem,
+  options?: { headers?: string[]; suppressOobWarning?: boolean }
 ): { findings: DiagnosticFinding[]; suggestedUnitSystem: UnitSystem | null } {
   const findings: DiagnosticFinding[] = [];
   let suggestedUnitSystem: UnitSystem | null = null;
 
   if (rows.length === 0) {
     return { findings, suggestedUnitSystem };
+  }
+
+  if (options?.headers && options.headers.length > 0) {
+    const unsupported = detectUnsupportedUnitsInHeaders(options.headers);
+    if (unsupported.length > 0) {
+      findings.push({
+        id: 'import-unsupported-units',
+        severity: 'warning',
+        category: 'import',
+        title: `Unsupported unit ${unsupported.length === 1 ? 'scale' : 'scales'} in CSV headers (${unsupported.map((u) => u.unit).join(', ')})`,
+        detail: `MoldTune converts °C/°F, bar/psi, mm/in, mm/s–in/s, and g/oz only. Headers ${unsupported.map((u) => `"${u.header}"`).join(', ')} will be imported numerically without scaling.`,
+        suggestion:
+          'Convert those columns to bar/psi, mm/in, g/oz, or °C/°F before importing if exact unit scaling is needed.',
+      });
+    }
   }
 
   const activeParams = job.parameters.filter((p) => p.active);
@@ -862,7 +881,12 @@ export function auditImportPreview(
   }
 
   // 3. Out-of-bounds mapped parameter values
-  if (importedTrials.length > 0 && !hasUnitMismatch && mappedParamIds.size > 0) {
+  if (
+    importedTrials.length > 0 &&
+    !hasUnitMismatch &&
+    !options?.suppressOobWarning &&
+    mappedParamIds.size > 0
+  ) {
     let oobTrials = 0;
     for (const trial of importedTrials) {
       let hasOob = false;
