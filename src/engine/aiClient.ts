@@ -449,10 +449,11 @@ export async function callAiProvider(
         }));
 
       const sendTemp = !/claude-(?:opus|sonnet|haiku)-([5-9]|\d{2,})/i.test(model);
+      const maxTokens = options.jsonMode ? 8192 : 4096;
       const makeAnthropicPayload = (includeTemperature: boolean) => {
         const payload: Record<string, unknown> = {
           model,
-          max_tokens: 2048,
+          max_tokens: maxTokens,
           messages: nonSystem,
         };
         if (includeTemperature) {
@@ -492,15 +493,27 @@ export async function callAiProvider(
 
       if (!res.ok) throw await formatHttpError(res, settings.provider);
       const data = (await res.json()) as {
+        stop_reason?: string;
         content?: Array<{ type?: string; text?: string }>;
       };
-      const text = (data.content ?? [])
-        .filter((b) => b.type === 'text' || typeof b.text === 'string')
+      const textBlocks = (data.content ?? []).filter(
+        (b) => b.type === 'text' && typeof b.text === 'string'
+      );
+      const sourceBlocks =
+        textBlocks.length > 0
+          ? textBlocks
+          : (data.content ?? []).filter((b) => typeof b.text === 'string');
+      const text = sourceBlocks
         .map((b) => b.text ?? '')
         .join('')
         .trim();
       if (!text) {
         throw new Error('Anthropic Claude returned an empty response.');
+      }
+      if (options.jsonMode && data.stop_reason === 'max_tokens') {
+        throw new Error(
+          'Anthropic Claude response was cut off before finishing the JSON audit (max_tokens reached). Try again or switch to a faster/non-thinking model.'
+        );
       }
       return text;
     }

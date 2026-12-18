@@ -514,4 +514,74 @@ describe('Anonymization, experiment parameter sanitization, and parsers', () => 
     expect(res.mappedCount).toBe(6);
     expect(res.mappings[6]).toEqual({ kind: 'ignore' });
   });
+
+  it('uses higher max_tokens for Anthropic JSON audits and throws on stop_reason=max_tokens', async () => {
+    const mockFetch = vi.fn<typeof fetch>();
+    mockFetch.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          stop_reason: 'max_tokens',
+          content: [{ type: 'text', text: '```json\n{"executiveSummary": "Cut off' }],
+        }),
+        { status: 200 }
+      )
+    );
+
+    await expect(
+      callAiProvider(
+        {
+          enabled: true,
+          provider: 'anthropic',
+          baseUrl: AI_PROVIDER_CONFIGS.anthropic.defaultBaseUrl,
+          model: 'claude-opus-5-5',
+          temperature: 0.2,
+          rememberApiKey: false,
+          anonymizeMetadata: true,
+        },
+        'sk-ant-test',
+        [{ role: 'user', content: 'audit' }],
+        { jsonMode: true },
+        mockFetch
+      )
+    ).rejects.toThrow(/max_tokens/i);
+
+    const body = JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
+    expect(body.max_tokens).toBe(8192);
+  });
+
+  it('extracts JSON wrapped in prose/fences with trailing commas and never dumps raw json markup on truncation', () => {
+    const wrappedWithTrailingComma = [
+      'Here is the audit result:',
+      '```json',
+      '{"executiveSummary": "Clean fit overall.", "biasAndErrorAssessment": ["Note A",],}',
+      '```',
+      'Let me know if you want more detail.',
+    ].join('\n');
+
+    const ok = parseAiProcessReview(wrappedWithTrailingComma, {
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      anonymized: true,
+    });
+    expect(ok.executiveSummary).toBe('Clean fit overall.');
+    expect(ok.biasAndErrorAssessment).toEqual(['Note A']);
+
+    const truncated = '```json\n{\n  "executiveSummary": "Run T4 looks noisy.",\n  "hiddenNoteInsights": [{"trialNumber": 4';
+    const recovered = parseAiProcessReview(truncated, {
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      anonymized: true,
+    });
+    expect(recovered.executiveSummary).toBe('Run T4 looks noisy.');
+    expect(recovered.biasAndErrorAssessment[0]).toMatch(/truncated or contained invalid JSON/i);
+
+    const brokenNoSummary = '```json\n{\n  "hiddenNoteInsights": [';
+    const fallback = parseAiProcessReview(brokenNoSummary, {
+      provider: 'anthropic',
+      model: 'claude-opus-5-5',
+      anonymized: true,
+    });
+    expect(fallback.executiveSummary).not.toContain('```');
+    expect(fallback.executiveSummary).not.toContain('{');
+  });
 });

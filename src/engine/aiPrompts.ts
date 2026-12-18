@@ -26,30 +26,64 @@ const VALID_ISSUE_TYPES = new Set<AiNoteInsight['issueType']>([
 
 function extractJsonObject(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
-  const withoutFences = trimmed
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
 
   const tryParse = (s: string): Record<string, unknown> | null => {
-    try {
-      const parsed = JSON.parse(s);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
+    const cleaned = s.trim();
+    if (!cleaned) return null;
+    for (const candidate of [
+      cleaned,
+      // Tolerate trailing commas before } or ]
+      cleaned.replace(/,\s*([}\]])/g, '$1'),
+    ]) {
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // fall through
       }
-    } catch {
-      // fall through
     }
     return null;
   };
 
-  const direct = tryParse(withoutFences);
+  // 1. Direct parse
+  const direct = tryParse(trimmed);
   if (direct) return direct;
 
+  // 2. Inside a markdown code fence anywhere in the response
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) {
+    const fenced = tryParse(fenceMatch[1]);
+    if (fenced) return fenced;
+  }
+
+  // 3. Outer brace slice (handles leading/trailing prose or unclosed fences)
   const firstBrace = trimmed.indexOf('{');
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
     return tryParse(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+  return null;
+}
+
+/**
+ * Last-resort extractor for truncated/malformed JSON responses so raw ```json
+ * markup is never displayed directly inside the Executive Engineering Summary.
+ */
+function extractFallbackSummaryFromMalformedJson(raw: string): string | null {
+  const looksLikeAuditJson =
+    /"executiveSummary"\s*:/i.test(raw) || /^```(?:json)?\s*\{/i.test(raw.trim());
+  if (!looksLikeAuditJson) return null;
+
+  const match = raw.match(/"executiveSummary"\s*:\s*"((?:\\.|[^"\\])*)"/s);
+  if (match) {
+    try {
+      const decoded = JSON.parse(`"${match[1]}"`) as string;
+      if (decoded.trim()) return decoded.trim();
+    } catch {
+      return match[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').trim();
+    }
   }
   return null;
 }
@@ -205,7 +239,7 @@ export function buildProcessAuditMessages(
     '3. Pay special attention to unstructured trial "notes" for hidden confounders (new resin lot, regrind %, moisture/drying issues, chiller/mold temp drift, purge, venting, check-ring slip) and untagged defects.',
     `4. Valid DefectType IDs for suggestedDefect are ONLY: ${validDefectList}. Use null if no defect tag applies.`,
     `5. For nextExperimentSuggestion.proposedParams, include ONLY unlocked active parameter IDs (${unlockedParamIds || 'none'}) with numeric values in ${unitSystem} units strictly inside the listed bounds. Never modify LOCKED parameters.`,
-    '6. Respond with ONLY a valid JSON object matching this exact schema:',
+    '6. Respond with ONLY a raw valid JSON object (no markdown code fences, no ```json wrapper, no text before or after) matching this exact schema:',
     '{',
     '  "executiveSummary": "2-3 sentence engineering assessment of data quality and process state",',
     '  "hiddenNoteInsights": [',
@@ -230,7 +264,7 @@ export function buildProcessAuditMessages(
   ].join('\n');
 
   const userPrompt = [
-    'Perform a thorough Process & Data Quality Audit on this molding job. Return JSON only.',
+    'Perform a thorough Process & Data Quality Audit on this molding job. Keep JSON concise and return raw JSON only (no code fences).',
     '',
     context,
   ].join('\n');
@@ -297,12 +331,37 @@ export function parseAiProcessReview(
   const obj = extractJsonObject(rawText);
 
   if (!obj) {
+    const recovered = extractFallbackSummaryFromMalformedJson(rawText);
+    if (recovered) {
+      return {
+        generatedAt: now,
+        providerUsed: meta.provider,
+        modelUsed: meta.model,
+        anonymized: meta.anonymized,
+        executiveSummary: recovered,
+        hiddenNoteInsights: [],
+        biasAndErrorAssessment: [
+          'The AI response was truncated or contained invalid JSON, so only the executive summary could be recovered. Run the audit again for full structured insights.',
+        ],
+        nextExperimentSuggestion: null,
+        shopFloorChecklist: [],
+      };
+    }
+
+    const stripped = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const isBrokenJson = stripped.startsWith('{') && /"\w+"\s*:/.test(stripped);
     return {
       generatedAt: now,
       providerUsed: meta.provider,
       modelUsed: meta.model,
       anonymized: meta.anonymized,
-      executiveSummary: rawText.trim() || 'No summary returned by model.',
+      executiveSummary: isBrokenJson
+        ? 'The AI returned incomplete or malformed JSON that could not be parsed. Try running the audit again.'
+        : stripped || 'No summary returned by model.',
       hiddenNoteInsights: [],
       biasAndErrorAssessment: [],
       nextExperimentSuggestion: null,
@@ -465,7 +524,7 @@ export function buildSmartColumnMappingMessages(
 
   const systemPrompt = [
     'You map CSV/controller export columns to MoldTune injection molding job fields.',
-    'Return ONLY valid JSON with schema:',
+    'Return ONLY a raw valid JSON object (no markdown code fences) with schema:',
     '{"mappings":[{"columnIndex":0,"target":"ignore"|"trialNumber"|"defects"|"notes"|"param:<id>"|"output:<id>"}],"suggestedUnitSystem":"SI"|"US"|null}',
     'Rules:',
     '- Each param:<id>, output:<id>, trialNumber, defects, and notes target may be assigned at most ONCE.',
