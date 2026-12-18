@@ -1,8 +1,18 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { SAMPLE_JOBS } from '../data/sampleJobs';
+import {
+  AI_PROVIDER_CONFIGS,
+  clearStoredApiKey,
+  DEFAULT_AI_SETTINGS,
+  loadStoredApiKey,
+  saveStoredApiKey,
+  validateEndpointUrl,
+} from '../engine/aiClient';
 import { runDataHealthAudit } from '../engine/diagnostics';
 import { runOptimization } from '../engine/optimizer';
 import {
+  AiProvider,
+  AiSettings,
   DataHealthReport,
   MoldingJob,
   OptimizationRecommendation,
@@ -18,6 +28,44 @@ interface PersistedState {
   activeJobId: string;
   unitSystem: UnitSystem;
   optimizationSettings: OptimizationSettings;
+  aiSettings: AiSettings;
+}
+
+const VALID_AI_PROVIDERS = new Set<AiProvider>([
+  'gemini',
+  'openai',
+  'anthropic',
+  'openai_compat',
+]);
+
+function hydrateAiSettings(raw?: Partial<AiSettings>): AiSettings {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_AI_SETTINGS };
+  }
+  const provider: AiProvider =
+    raw.provider && VALID_AI_PROVIDERS.has(raw.provider)
+      ? raw.provider
+      : DEFAULT_AI_SETTINGS.provider;
+  const cfg = AI_PROVIDER_CONFIGS[provider];
+  const candidateUrl =
+    typeof raw.baseUrl === 'string' && raw.baseUrl.trim()
+      ? raw.baseUrl.trim()
+      : cfg.defaultBaseUrl;
+  const endpointCheck = validateEndpointUrl(candidateUrl);
+
+  return {
+    enabled: Boolean(raw.enabled),
+    provider,
+    baseUrl: endpointCheck.ok ? endpointCheck.normalizedUrl : cfg.defaultBaseUrl,
+    model: typeof raw.model === 'string' ? raw.model : cfg.defaultModel,
+    temperature:
+      typeof raw.temperature === 'number' && Number.isFinite(raw.temperature)
+        ? Math.max(0, Math.min(1, raw.temperature))
+        : DEFAULT_AI_SETTINGS.temperature,
+    rememberApiKey: Boolean(raw.rememberApiKey),
+    anonymizeMetadata:
+      typeof raw.anonymizeMetadata === 'boolean' ? raw.anonymizeMetadata : true,
+  };
 }
 
 function cloneSampleJobs(): MoldingJob[] {
@@ -45,6 +93,9 @@ function loadInitialState(): PersistedState {
                 ? Math.max(0.05, Math.min(1, parsed.optimizationSettings.maxStepFraction))
                 : 0.25,
           },
+          aiSettings: hydrateAiSettings(
+            (parsed as { aiSettings?: Partial<AiSettings> }).aiSettings
+          ),
         };
       }
     }
@@ -61,6 +112,7 @@ function loadInitialState(): PersistedState {
       mode: 'single',
       maxStepFraction: 0.25,
     },
+    aiSettings: { ...DEFAULT_AI_SETTINGS },
   };
 }
 
@@ -71,6 +123,8 @@ interface JobContextValue {
   activeJob: MoldingJob;
   unitSystem: UnitSystem;
   optimizationSettings: OptimizationSettings;
+  aiSettings: AiSettings;
+  aiApiKey: string;
   recommendation: OptimizationRecommendation;
   dataHealth: DataHealthReport;
   activeTab: ActiveTab;
@@ -79,6 +133,9 @@ interface JobContextValue {
   setActiveTab: (tab: ActiveTab) => void;
   setUnitSystem: (sys: UnitSystem) => void;
   setOptimizationSettings: (updater: Partial<OptimizationSettings>) => void;
+  setAiSettings: (updater: Partial<AiSettings>) => void;
+  setAiApiKey: (key: string) => void;
+  clearAiApiKey: () => void;
   selectJob: (jobId: string) => void;
   createJob: (job: MoldingJob) => void;
   updateActiveJob: (updater: (prev: MoldingJob) => MoldingJob) => void;
@@ -99,6 +156,9 @@ const JobContext = createContext<JobContextValue | null>(null);
 
 export function JobProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<PersistedState>(() => loadInitialState());
+  const [aiApiKeyState, setAiApiKeyState] = useState<string>(() =>
+    loadStoredApiKey(state.aiSettings.provider, state.aiSettings.rememberApiKey)
+  );
   const [activeTab, setActiveTab] = useState<ActiveTab>('optimize');
   const [draftTrialParams, setDraftTrialParams] = useState<Record<string, number> | null>(null);
   const [whatIfParams, setWhatIfParams] = useState<Record<string, number> | null>(null);
@@ -147,6 +207,50 @@ export function JobProvider({ children }: { children: React.ReactNode }) {
       },
     }));
   }, []);
+
+  const setAiSettings = useCallback(
+    (updater: Partial<AiSettings>) => {
+      const prevProvider = state.aiSettings.provider;
+      const nextProvider = updater.provider ?? prevProvider;
+      const nextRemember =
+        updater.rememberApiKey !== undefined
+          ? updater.rememberApiKey
+          : state.aiSettings.rememberApiKey;
+
+      setState((prev) => ({
+        ...prev,
+        aiSettings: {
+          ...prev.aiSettings,
+          ...updater,
+        },
+      }));
+
+      if (nextProvider !== prevProvider) {
+        const reloaded = loadStoredApiKey(nextProvider, nextRemember);
+        setAiApiKeyState(reloaded);
+      } else if (updater.rememberApiKey !== undefined) {
+        saveStoredApiKey(nextProvider, aiApiKeyState, nextRemember);
+      }
+    },
+    [state.aiSettings.provider, state.aiSettings.rememberApiKey, aiApiKeyState]
+  );
+
+  const setAiApiKey = useCallback(
+    (key: string) => {
+      setAiApiKeyState(key);
+      saveStoredApiKey(
+        state.aiSettings.provider,
+        key,
+        state.aiSettings.rememberApiKey
+      );
+    },
+    [state.aiSettings.provider, state.aiSettings.rememberApiKey]
+  );
+
+  const clearAiApiKey = useCallback(() => {
+    setAiApiKeyState('');
+    clearStoredApiKey(state.aiSettings.provider);
+  }, [state.aiSettings.provider]);
 
   const createJob = useCallback((job: MoldingJob) => {
     setState((prev) => ({
@@ -280,6 +384,8 @@ export function JobProvider({ children }: { children: React.ReactNode }) {
     activeJob,
     unitSystem: state.unitSystem,
     optimizationSettings: state.optimizationSettings,
+    aiSettings: state.aiSettings,
+    aiApiKey: aiApiKeyState,
     recommendation,
     dataHealth,
     activeTab,
@@ -288,6 +394,9 @@ export function JobProvider({ children }: { children: React.ReactNode }) {
     setActiveTab,
     setUnitSystem,
     setOptimizationSettings,
+    setAiSettings,
+    setAiApiKey,
+    clearAiApiKey,
     selectJob,
     createJob,
     updateActiveJob,

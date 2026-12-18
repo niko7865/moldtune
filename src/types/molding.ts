@@ -298,3 +298,53 @@ export interface DataHealthReport {
   collinearPairs: CollinearPair[];
   vifs: Record<string, number>;
 }
+
+export type AiProvider = 'gemini' | 'openai' | 'anthropic' | 'openai_compat';
+
+export interface AiSettings {
+  enabled: boolean;
+  provider: AiProvider;
+  baseUrl: string;
+  model: string;
+  temperature: number;
+  rememberApiKey: boolean;
+  anonymizeMetadata: boolean;
+}
+
+export interface AiChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiNoteInsight {
+  trialNumber: number | null;
+  issueType:
+    | 'hidden_confounder'
+    | 'untagged_defect'
+    | 'material_moisture'
+    | 'process_event'
+    | 'data_quality';
+  summary: string;
+  suggestedDefect?: DefectType | null;
+  suggestExclude?: boolean;
+  evidenceQuote?: string;
+}
+
+export interface AiDeconfoundingExperiment {
+  title: string;
+  rationale: string;
+  suggestedChanges: string;
+  resolvedParamsSi?: Record<string, number> | null;
+}
+
+export interface AiProcessReviewResult {
+  generatedAt: string;
+  providerUsed: AiProvider;
+  modelUsed: string;
+  anonymized: boolean;
+  executiveSummary: string;
+  hiddenNoteInsights: AiNoteInsight[];
+  biasAndErrorAssessment: string[];
+  nextExperimentSuggestion: AiDeconfoundingExperiment | null;
+  shopFloorChecklist: string[];
+}

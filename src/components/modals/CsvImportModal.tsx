@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { AlertTriangle, FileSpreadsheet, Upload, X, XCircle } from 'lucide-react';
+import { AlertTriangle, FileSpreadsheet, Sparkles, Upload, X, XCircle } from 'lucide-react';
+import { buildSmartColumnMappingMessages, parseAiColumnMappings } from '../../engine/aiPrompts';
+import { callAiProvider, isLocalHostUrl } from '../../engine/aiClient';
 import { auditImportPreview } from '../../engine/diagnostics';
 import { useJobStore } from '../../store/JobContext';
 import { UnitSystem } from '../../types/molding';
@@ -30,10 +32,21 @@ function decodeTarget(val: string): ColumnTarget {
 }
 
 export function CsvImportModal({ open, onClose }: Props) {
-  const { activeJob, unitSystem, recommendation, importTrials, setActiveTab } = useJobStore();
+  const {
+    activeJob,
+    unitSystem,
+    recommendation,
+    aiSettings,
+    aiApiKey,
+    importTrials,
+    setActiveTab,
+  } = useJobStore();
   const [rawText, setRawText] = useState('');
   const [csvUnits, setCsvUnits] = useState<UnitSystem>(unitSystem);
   const [manualMappings, setManualMappings] = useState<ColumnTarget[] | null>(null);
+  const [aiMappingBusy, setAiMappingBusy] = useState(false);
+  const [aiMappingInfo, setAiMappingInfo] = useState<string | null>(null);
+  const [aiMappingError, setAiMappingError] = useState<string | null>(null);
 
   const buildExamplePaste = () => {
     const activeParams = activeJob.parameters.filter((p) => p.active);
@@ -111,12 +124,51 @@ export function CsvImportModal({ open, onClose }: Props) {
     const text = await file.text();
     setRawText(text);
     setManualMappings(null);
+    setAiMappingInfo(null);
+    setAiMappingError(null);
   };
 
   const handleMappingChange = (colIdx: number, val: string) => {
     const next = [...mappings];
     next[colIdx] = decodeTarget(val);
     setManualMappings(next);
+  };
+
+  const canAiMap =
+    aiSettings.enabled &&
+    aiSettings.model.trim().length > 0 &&
+    (aiApiKey.trim().length > 0 ||
+      (aiSettings.provider === 'openai_compat' && isLocalHostUrl(aiSettings.baseUrl)));
+
+  const handleAiSmartMap = async () => {
+    if (!canAiMap || parsed.headers.length === 0 || aiMappingBusy) return;
+    setAiMappingBusy(true);
+    setAiMappingInfo(null);
+    setAiMappingError(null);
+    try {
+      const messages = buildSmartColumnMappingMessages(
+        parsed.headers,
+        parsed.rows,
+        activeJob
+      );
+      const raw = await callAiProvider(aiSettings, aiApiKey, messages, { jsonMode: true });
+      const res = parseAiColumnMappings(raw, parsed.headers, activeJob);
+      setManualMappings(res.mappings);
+      if (res.suggestedUnitSystem) {
+        setCsvUnits(res.suggestedUnitSystem);
+      }
+      setAiMappingInfo(
+        `AI (${aiSettings.model.trim()}) mapped ${res.mappedCount} of ${parsed.headers.length} columns${
+          res.suggestedUnitSystem ? ` and detected ${res.suggestedUnitSystem} units` : ''
+        }.`
+      );
+    } catch (err) {
+      setAiMappingError(
+        err instanceof Error ? err.message : 'AI column mapping failed.'
+      );
+    } finally {
+      setAiMappingBusy(false);
+    }
   };
 
   const handleImport = () => {
@@ -204,15 +256,51 @@ export function CsvImportModal({ open, onClose }: Props) {
               onChange={(e) => {
                 setRawText(e.target.value);
                 setManualMappings(null);
+                setAiMappingInfo(null);
+                setAiMappingError(null);
               }}
             />
           </div>
 
           {parsed.headers.length > 0 && (
             <div>
-              <h3 style={{ margin: '0 0 8px', fontSize: 13.5 }}>
-                Column Mapping ({parsed.rows.length} data {parsed.rows.length === 1 ? 'row' : 'rows'} detected)
-              </h3>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  marginBottom: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <h3 style={{ margin: 0, fontSize: 13.5 }}>
+                  Column Mapping ({parsed.rows.length} data {parsed.rows.length === 1 ? 'row' : 'rows'} detected)
+                </h3>
+                {canAiMap && (
+                  <button
+                    id="btn-ai-smart-map"
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={aiMappingBusy}
+                    onClick={handleAiSmartMap}
+                  >
+                    <Sparkles size={13} />
+                    {aiMappingBusy ? 'Mapping…' : 'AI Smart Map'}
+                  </button>
+                )}
+              </div>
+
+              {aiMappingInfo && (
+                <div className="status-banner success" style={{ marginBottom: 8 }}>
+                  <span style={{ fontSize: 12.5 }}>{aiMappingInfo}</span>
+                </div>
+              )}
+              {aiMappingError && (
+                <div className="status-banner warn" style={{ marginBottom: 8 }}>
+                  <span style={{ fontSize: 12.5 }}>{aiMappingError}</span>
+                </div>
+              )}
               <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
                 <table className="data-table">
                   <thead>

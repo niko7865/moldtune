@@ -12,6 +12,7 @@ import {
   roundToDecimals,
   toDisplayValue,
 } from '../../utils/units';
+import { AiCopilotPanel } from '../AiCopilotPanel';
 import { DataHealthPanel } from '../DataHealthPanel';
 import { OperatingWindowHeatmap } from '../charts/OperatingWindowHeatmap';
 import { SensitivityChart } from '../charts/SensitivityChart';
@@ -80,6 +81,7 @@ export function AnalysisWhatIfTab() {
   return (
     <div className="stack-gap">
       <DataHealthPanel />
+      <AiCopilotPanel />
 
       <section className="grid-2-equal">
         {/* Left: Batch Parameter Sensitivity & Model Diagnostics */}
